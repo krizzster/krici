@@ -1,10 +1,11 @@
 --[[
-    Krici - standalone MM2 combat hub (Krici v1.1)
+    Krici - standalone MM2 combat hub (Krici v1.2)
     Theme : black with whitish accent
     Tabs  : Combat (Knife, Gun) | Visuals (ESP, Gun)
     Values: same as ODH Aim "Revert" (Config 3 - Anti-Tryhard). All editable.
     Hooks : __namecall (knife throw + gun shoot remotes) + WeaponService aim target.
-    Roles : Knife tool = Murderer, Gun tool = Sheriff, gun moved to another
+    Roles : server round data (all players, from round start) + tool fallback.
+            Knife tool = Murderer, Gun tool = Sheriff, gun moved to another
             player = Hero, everyone else = Innocent.
 ]]
 
@@ -18,6 +19,7 @@ end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
@@ -102,10 +104,23 @@ local function getCharacter()
     return LocalPlayer.Character
 end
 
+local function hasWeaponTag(tool, tag)
+    local ok, result = pcall(function() return CollectionService:HasTag(tool, tag) end)
+    return ok and result == true
+end
+
+local function getItemType(tool)
+    local ok, value = pcall(function() return tool:GetAttribute("ItemType") end)
+    if ok and type(value) == "string" then return string.lower(value) end
+    return ""
+end
+
 local function isKnifeTool(tool)
     if not tool or not tool:IsA("Tool") then return false end
     local name = string.lower(tool.Name)
     if string.find(name, "gun", 1, true) then return false end
+    if hasWeaponTag(tool, "Weapon_Knife") then return true end
+    if string.find(getItemType(tool), "knife", 1, true) then return true end
     if string.find(name, "knife", 1, true) then return true end
     if tool:FindFirstChild("KnifeServer") or tool:FindFirstChild("Throw") or tool:FindFirstChild("Stab") or tool:FindFirstChild("KnifeClient") or tool:FindFirstChild("KnifeLocal") then
         return true
@@ -121,6 +136,8 @@ local function isGunTool(tool)
     if not tool or not tool:IsA("Tool") then return false end
     local name = string.lower(tool.Name)
     if string.find(name, "knife", 1, true) then return false end
+    if hasWeaponTag(tool, "Weapon_Gun") then return true end
+    if string.find(getItemType(tool), "gun", 1, true) then return true end
     if string.find(name, "gun", 1, true) or string.find(name, "revolver", 1, true) then return true end
     if tool:FindFirstChild("IsGun") or tool:FindFirstChild("Shoot") then return true end
     return false
@@ -197,7 +214,9 @@ end
 local function getVelocity(player, part)
     local list = Samples[player]
     if list and #list >= 2 then
-        local first = list[1]
+        -- Use only the newest samples so quick turns are followed faster.
+        local count = math.min(#list, 4)
+        local first = list[#list - count + 1]
         local last = list[#list]
         local dt = last.t - first.t
         if dt > 0.03 then
@@ -287,17 +306,20 @@ local function computeAim(cfg, weapon)
         velocity = velocity.Unit * 120
     end
 
-    -- Lead time in seconds.
-    local lead = 0
+    -- Lead time in seconds: full round-trip ping plus travel time.
+    local distanceToTarget = (partPos - root.Position).Magnitude
+    local travelSpeed = 1000
+    if weapon ~= "gun" then travelSpeed = 180 end
+    local lead = clamp(distanceToTarget / travelSpeed, 0, 0.25)
     if cfg.PredictPing then
         if cfg.PrioritizePing then
-            lead = pingOneWay
+            lead = lead + clamp(pingOneWay * 2, 0.02, 0.2)
         else
-            lead = 0.05
+            lead = lead + 0.05
         end
     end
     if cfg.PredictLag then
-        lead = lead + 0.05
+        lead = lead + 0.06
     end
 
     local horizontalScale = cfg.H / 100
@@ -315,8 +337,8 @@ end
 -- Velocity / ping sampler. Runs every Sim Timer milliseconds.
 task.spawn(function()
     while Running do
-        local hasWeapon = (KnifeConfig.Enabled and getKnife()) or (GunConfig.Enabled and getGun())
-        if hasWeapon then
+        -- Always sample, so velocity is ready before the first shot.
+        if Running then
             local now = os.clock()
             local okPing, pingMs = pcall(function()
                 return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
@@ -374,7 +396,7 @@ local function isKnifeAimRemote(object)
         if not knife then return false end
         local lname = string.lower(object.Name)
         local lpath = string.lower(object:GetFullName())
-        if string.find(lname, "stab", 1, true) or string.find(lname, "touch", 1, true) or string.find(lname, "hit", 1, true) then
+        if string.find(lname, "stab", 1, true) or string.find(lname, "touch", 1, true) or string.find(lname, "hit", 1, true) or string.find(lname, "gone", 1, true) then
             return false
         end
         if string.find(lpath, "shoot", 1, true) or string.find(lpath, "gun", 1, true) then
@@ -400,8 +422,8 @@ local function isGunAimRemote(object)
         local gun = getGun()
         if not gun then return false end
         local lname = string.lower(object.Name)
-        if string.find(lname, "reload", 1, true) then return false end
-        if not (string.find(lname, "shoot", 1, true) or string.find(lname, "fire", 1, true)) then
+        if string.find(lname, "reload", 1, true) or string.find(lname, "lock", 1, true) then return false end
+        if not (string.find(lname, "shoot", 1, true) or string.find(lname, "fire", 1, true) or string.find(lname, "beam", 1, true)) then
             return false
         end
         if object:IsDescendantOf(gun) then return true end
@@ -422,25 +444,38 @@ local function getWeaponOrigin(root)
     return Vector3.new(0, 0, 0)
 end
 
+-- The shot starts just above the target, so hats, walls and other players
+-- cannot block the ray. Working MM2 aim scripts use this trick.
+local function nearTargetOrigin(aimPos)
+    return aimPos + Vector3.new(0, 3, 0)
+end
+
 -- Rewrites remote arguments so the throw / shot goes to the predicted target.
-local function rewriteAimArgs(args, count, aimCFrame, aimPos)
+local function rewriteAimArgs(args, count, aimCFrame, aimPos, weaponKind)
     local character = getCharacter()
     local root = character and character:FindFirstChild("HumanoidRootPart")
     local origin = getWeaponOrigin(root)
+    local originPos = nearTargetOrigin(aimPos)
     local direction = aimPos - origin
     if direction.Magnitude < 0.01 then
         direction = Vector3.new(0, 0, -1)
     else
         direction = direction.Unit
     end
+    local shotDirection = aimPos - originPos
+    if shotDirection.Magnitude < 0.01 then
+        shotDirection = Vector3.new(0, -1, 0)
+    else
+        shotDirection = shotDirection.Unit
+    end
 
     local function aimValue(index)
-        local valueType = typeof(args[index])
+        local value = args[index]
+        local valueType = typeof(value)
         if valueType == "CFrame" then
             args[index] = aimCFrame
             return true
         elseif valueType == "Vector3" then
-            local value = args[index]
             if value.Magnitude <= 5 then
                 args[index] = direction * math.max(value.Magnitude, 0.05)
             else
@@ -448,10 +483,9 @@ local function rewriteAimArgs(args, count, aimCFrame, aimPos)
             end
             return true
         elseif valueType == "Ray" then
-            local ray = args[index]
-            local toTarget = aimPos - ray.Origin
+            local toTarget = aimPos - value.Origin
             if toTarget.Magnitude > 0.01 then
-                args[index] = Ray.new(ray.Origin, toTarget.Unit * math.max(ray.Direction.Magnitude, toTarget.Magnitude))
+                args[index] = Ray.new(value.Origin, toTarget.Unit * math.max(value.Direction.Magnitude, toTarget.Magnitude))
                 return true
             end
         end
@@ -463,15 +497,25 @@ local function rewriteAimArgs(args, count, aimCFrame, aimPos)
     end
     local firstType, secondType = typeof(args[1]), typeof(args[2])
     if firstType == "CFrame" and secondType == "CFrame" then
-        -- First CFrame is the origin (keep it), second is the target.
+        -- (origin CFrame, target CFrame): move the origin next to the target.
+        args[1] = CFrame.new(originPos, aimPos)
         args[2] = aimCFrame
         return true
     end
     if firstType == "CFrame" and secondType == "Vector3" then
-        return aimValue(2)
+        local second = args[2]
+        args[1] = CFrame.new(originPos, aimPos)
+        if second.Magnitude <= 5 then
+            args[2] = shotDirection * math.max(second.Magnitude, 0.05)
+        else
+            args[2] = aimPos
+        end
+        return true
     end
     if firstType == "Vector3" and secondType == "Vector3" then
-        return aimValue(2)
+        args[1] = originPos
+        args[2] = aimPos
+        return true
     end
     local replaced = false
     for index = 1, count do
@@ -480,32 +524,29 @@ local function rewriteAimArgs(args, count, aimCFrame, aimPos)
     return replaced
 end
 
-local function handleRemoteFire(object, method, ...)
-    local cfg, weaponKind = nil, nil
+-- Returns cfg, weaponKind when the remote is a knife throw or a gun shot.
+local function resolveAimRemote(object)
     if KnifeConfig.Enabled and isKnifeAimRemote(object) then
-        cfg, weaponKind = KnifeConfig, "knife"
+        return KnifeConfig, "knife"
     elseif GunConfig.Enabled and isGunAimRemote(object) then
-        cfg, weaponKind = GunConfig, "gun"
-    else
-        return false, nil
+        return GunConfig, "gun"
     end
-
-    local okAim, aimCFrame, aimPos = pcall(computeAim, cfg, weaponKind)
-    if not okAim or not aimCFrame then return false, nil end
-
-    local args = table.pack(...)
-    if not rewriteAimArgs(args, args.n, aimCFrame, aimPos) then return false, nil end
-    local direct = object[method]
-    if type(direct) ~= "function" then return false, nil end
-    return true, direct(object, table.unpack(args, 1, args.n))
+    return nil, nil
 end
 
 local function namecallHook(self, ...)
     local method = getnamecallmethod()
     if method == "FireServer" or method == "InvokeServer" then
-        local ok, handled, result = pcall(handleRemoteFire, self, method, ...)
-        if ok and handled then
-            return result
+        local okRemote, cfg, weaponKind = pcall(resolveAimRemote, self)
+        if okRemote and cfg then
+            local okAim, aimCFrame, aimPos = pcall(computeAim, cfg, weaponKind)
+            if okAim and aimCFrame and aimPos then
+                local args = table.pack(...)
+                if rewriteAimArgs(args, args.n, aimCFrame, aimPos, weaponKind) then
+                    -- Send the edited arguments through the original namecall.
+                    return origNamecall(self, table.unpack(args, 1, args.n))
+                end
+            end
         end
     end
     return origNamecall(self, ...)
@@ -540,9 +581,15 @@ local function installWeaponServiceHook()
             if type(raw) == "function" then
                 serviceHooks[#serviceHooks + 1] = { svc = svc, key = key, raw = raw }
                 svc[key] = function(...)
+                    local cfg, kind = nil, nil
                     if KnifeConfig.Enabled and getKnife() then
-                        local okAim, aimCFrame, aimPos = pcall(computeAim, KnifeConfig, "knife")
-                        if okAim and aimCFrame then
+                        cfg, kind = KnifeConfig, "knife"
+                    elseif GunConfig.Enabled and getGun() then
+                        cfg, kind = GunConfig, "gun"
+                    end
+                    if cfg then
+                        local okAim, aimCFrame, aimPos = pcall(computeAim, cfg, kind)
+                        if okAim and aimCFrame and aimPos then
                             if key == "GetTargetPosition" then return aimPos end
                             return aimCFrame
                         end
@@ -616,7 +663,150 @@ local RoleState = {
     gunHolder = nil,
     sheriff = nil,
     emptySince = nil,
+    server = {},         -- [player] = "Murderer" | "Sheriff" | "Hero" | "Innocent"
+    hasServerData = false,
+    lastData = 0,        -- clock time of the last server role table
+    sourcesReady = false,
+    module = nil,
+    dataRemotes = {},
 }
+
+local function cleanRole(value)
+    if type(value) == "table" then
+        value = value.Role or value.SelectedRole or value.role or value.RoleName
+    end
+    if type(value) ~= "string" then return nil end
+    local lower = string.lower(value)
+    if string.find(lower, "murder", 1, true) then return "Murderer" end
+    if string.find(lower, "sheriff", 1, true) then return "Sheriff" end
+    if string.find(lower, "hero", 1, true) then return "Hero" end
+    if string.find(lower, "innocent", 1, true) then return "Innocent" end
+    return nil
+end
+
+local function resolveRolePlayer(key, info)
+    local player = nil
+    if typeof(key) == "Instance" and key:IsA("Player") then
+        player = key
+    elseif type(key) == "string" then
+        player = Players:FindFirstChild(key)
+    end
+    if not player and type(info) == "table" then
+        local name = info.Name or info.PlayerName or info.Username or info.Player
+        if typeof(name) == "Instance" and name:IsA("Player") then
+            player = name
+        elseif type(name) == "string" then
+            player = Players:FindFirstChild(name)
+        end
+    end
+    return player
+end
+
+-- Reads a player-data table like { [playerName] = { Role = "Murderer" } }.
+local function parsePlayerData(data, replace)
+    if type(data) ~= "table" then return false end
+    if type(data.PlayerData) == "table" then data = data.PlayerData end
+    if type(data.players) == "table" then data = data.players end
+    local found = false
+    local fresh = {}
+    for key, info in pairs(data) do
+        local player = resolveRolePlayer(key, info)
+        if player then
+            local raw = info
+            local dead = false
+            if type(info) == "table" then
+                raw = info.Role or info.SelectedRole or info.role or info.RoleName
+                dead = info.Dead == true or info.Killed == true
+            end
+            if type(raw) == "string" then
+                found = true
+                local role = nil
+                if not dead then role = cleanRole(raw) end
+                if replace then
+                    fresh[player] = role or false
+                elseif role then
+                    RoleState.server[player] = role
+                end
+            end
+        end
+    end
+    if found then
+        RoleState.lastData = os.clock()
+        if replace then
+            local cleaned = {}
+            for player, role in pairs(fresh) do
+                if role then cleaned[player] = role end
+            end
+            RoleState.server = cleaned
+        end
+        RoleState.hasServerData = true
+    end
+    return found
+end
+
+local function setupRoleSources()
+    if RoleState.sourcesReady then return end
+    RoleState.sourcesReady = true
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    RoleState.module = modules and modules:FindFirstChild("CurrentRoundClient")
+    for _, name in ipairs({ "GetLatestPlayerData", "GetCurrentPlayerData", "GetPlayerData" }) do
+        local remote = ReplicatedStorage:FindFirstChild(name, true)
+        if remote and remote:IsA("RemoteFunction") then
+            RoleState.dataRemotes[#RoleState.dataRemotes + 1] = remote
+        end
+    end
+    for _, name in ipairs({ "PlayerDataChanged", "UpdatePlayerData", "RoundStart" }) do
+        local event = ReplicatedStorage:FindFirstChild(name, true)
+        if event and event:IsA("RemoteEvent") then
+            local isRoundStart = (name == "RoundStart")
+            track(event.OnClientEvent:Connect(function(first, second)
+                local payload = first
+                if isRoundStart and type(payload) ~= "table" then payload = second end
+                pcall(function()
+                    if isRoundStart then
+                        RoleState.server = {}
+                        parsePlayerData(payload, true)
+                    else
+                        parsePlayerData(payload, false)
+                    end
+                end)
+            end))
+        end
+    end
+end
+
+-- Background loop: reads the round module that holds all roles.
+task.spawn(function()
+    while Running do
+        pcall(setupRoleSources)
+        pcall(function()
+            if RoleState.module then
+                local ok, roundClient = pcall(require, RoleState.module)
+                if ok and type(roundClient) == "table" and type(roundClient.PlayerData) == "table" then
+                    parsePlayerData(roundClient.PlayerData, true)
+                end
+            end
+        end)
+        task.wait(0.4)
+    end
+end)
+
+-- Background loop: asks the server for the role table (all players).
+task.spawn(function()
+    while Running do
+        pcall(setupRoleSources)
+        for _, remote in ipairs(RoleState.dataRemotes) do
+            if not Running then break end
+            pcall(function()
+                local ok, result = pcall(function() return remote:InvokeServer() end)
+                if ok and type(result) == "table" then
+                    parsePlayerData(result, true)
+                end
+            end)
+        end
+        task.wait(0.5)
+    end
+end)
 
 local function findRoleTool(player, kind)
     local function check(tool)
@@ -637,31 +827,47 @@ local function findRoleTool(player, kind)
     return nil
 end
 
--- Reads every player's tools. First gun holder of the round = Sheriff.
--- If the gun moves to another player, that player = Hero.
+-- Server role table (all players, from round start) is the first source.
+-- Tools are the fallback. First gun holder of the round = Sheriff;
+-- if the gun moves to another player, that player = Hero.
 local function updateRoles()
+    local now = os.clock()
+    local fresh = RoleState.hasServerData and (now - RoleState.lastData) <= 2.5
     local knifeHolder, gunHolder = nil, nil
+    local serverMurderer, serverSheriff, serverHero = nil, nil, nil
     for _, player in ipairs(Players:GetPlayers()) do
         if findRoleTool(player, "knife") then knifeHolder = player end
         if findRoleTool(player, "gun") then gunHolder = player end
+        if fresh then
+            local role = RoleState.server[player]
+            if role == "Murderer" and not serverMurderer then serverMurderer = player end
+            if role == "Sheriff" and not serverSheriff then serverSheriff = player end
+            if role == "Hero" and not serverHero then serverHero = player end
+        end
     end
 
-    if not knifeHolder and not gunHolder then
-        -- No round weapons at all: round ended (or lobby). Reset after 1.5 s.
-        if not RoleState.emptySince then RoleState.emptySince = os.clock() end
-        if os.clock() - RoleState.emptySince > 1.5 then
+    if not knifeHolder and not gunHolder and not serverMurderer and not serverSheriff and not serverHero then
+        -- No round weapons and no server roles: round ended (or lobby).
+        if not RoleState.emptySince then RoleState.emptySince = now end
+        if now - RoleState.emptySince > 1.5 then
             RoleState.sheriff = nil
             RoleState.murderer = nil
             RoleState.gunHolder = nil
+            RoleState.server = {}
+            RoleState.hasServerData = false
         end
         return
     end
 
     RoleState.emptySince = nil
-    RoleState.murderer = knifeHolder
+    RoleState.murderer = serverMurderer or knifeHolder
     RoleState.gunHolder = gunHolder
-    if gunHolder and RoleState.sheriff == nil then
-        RoleState.sheriff = gunHolder
+    if RoleState.sheriff == nil then
+        if serverSheriff then
+            RoleState.sheriff = serverSheriff
+        elseif not (fresh and serverHero) then
+            RoleState.sheriff = gunHolder
+        end
     end
 end
 
@@ -671,6 +877,10 @@ local function roleOf(player)
         if player == RoleState.sheriff then return "Sheriff" end
         return "Hero"
     end
+    local serverRole = RoleState.server[player]
+    if serverRole == "Murderer" then return "Murderer" end
+    if serverRole == "Sheriff" then return "Sheriff" end
+    if serverRole == "Hero" then return "Hero" end
     return "Innocent"
 end
 
@@ -1818,3 +2028,6 @@ track(RunService.RenderStepped:Connect(function()
 end))
 
 print("[Krici] loaded | tabs=Combat,Visuals | menus=Knife,Gun,ESP,GunVisuals | hooks: namecall=" .. tostring(hookedNamecall))
+task.delay(3, function()
+    print("[Krici] roles | serverRoleRemotes=" .. tostring(#RoleState.dataRemotes) .. " | module=" .. tostring(RoleState.module ~= nil) .. " | serverData=" .. tostring(RoleState.hasServerData))
+end)
