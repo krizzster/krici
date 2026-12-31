@@ -1,7 +1,7 @@
 --[[
-    Krici - standalone MM2 combat hub (Krici v1.3)
+    Krici - standalone MM2 combat hub (Krici v1.4)
     Theme : black with whitish accent
-    Tabs  : Combat (Knife, Gun) | Visuals (ESP, Gun Holder)
+    Tabs  : Combat (Knife, Gun) | Visuals (ESP, Dropped Gun) | Testing (Debug, Configs)
     Values: same as ODH Aim "Revert" (Config 3 - Anti-Tryhard). All editable.
     Hooks : __namecall (knife throw + gun shoot remotes).
     Roles : server round data (all players, from round start) + tool fallback.
@@ -28,8 +28,7 @@ local LocalPlayer = Players.LocalPlayer
 local KnifeConfig = {
     Enabled = true,
     KillAura = false,
-    FOV = 200,
-    Aura = 2,
+    Part = "UpperTorso",
     SimTimer = 65,
     Interval = 500,
     X = -1,
@@ -45,8 +44,7 @@ local KnifeConfig = {
 
 local GunConfig = {
     Enabled = true,
-    FOV = 200,
-    Aura = 2,
+    Part = "UpperTorso",
     SimTimer = 65,
     Interval = 500,
     X = -1,
@@ -69,6 +67,26 @@ local VisualsConfig = {
     GunESP = false,
     GunChams = false,
 }
+
+local DebugConfig = {
+    GunTracer = false,
+    KnifeTracer = false,
+    LocalTrail = false,
+    TargetTrail = false,
+}
+
+local GlobalConfig = {
+    AutoLoad = false,
+    ConfigName = "default",
+}
+
+local Refreshers = {}
+local roleOf
+local function refreshUI()
+    for _, fn in ipairs(Refreshers) do
+        pcall(fn)
+    end
+end
 
 local RoleColors = {
     Sheriff = Color3.fromRGB(70, 150, 255),   -- blue
@@ -99,6 +117,20 @@ end
 
 local Samples = {}      -- [player] = { {t = clock, pos = Vector3}, ... }
 local pingOneWay = 0.05 -- seconds
+
+local DebugState = {
+    lastTarget = nil,
+    lastTargetPart = nil,
+    lastAimPos = nil,
+    lastDistance = 0,
+    lastVelocity = Vector3.new(0, 0, 0),
+    lastWeapon = nil,
+    logLines = {},
+    folder = nil,
+    trails = {},
+    label = nil,
+    gui = nil,
+}
 
 local function getCharacter()
     return LocalPlayer.Character
@@ -173,8 +205,12 @@ local function getKnifeAnywhere()
     return nil
 end
 
-local function getAimPart(character)
+local function getAimPart(character, preferred)
     if not character then return nil end
+    if type(preferred) == "string" and preferred ~= "" then
+        local preferredPart = character:FindFirstChild(preferred)
+        if preferredPart and preferredPart:IsA("BasePart") then return preferredPart end
+    end
     local names = { "UpperTorso", "Torso", "HumanoidRootPart", "Head" }
     for _, partName in ipairs(names) do
         local part = character:FindFirstChild(partName)
@@ -270,28 +306,20 @@ local function computeAim(cfg, weapon)
     local camera = workspace.CurrentCamera
     if not root or not camera then return nil end
 
-    local anchor = getCrosshair(camera)
-    local radius = cfg.FOV + cfg.Aura * 10
+    -- 360 aim: no cursor FOV limit. Pick the nearest player in line of sight.
     local bestPlayer, bestPart, bestScore = nil, nil, math.huge
     local cameraPos = camera.CFrame.Position
 
     for _, player in ipairs(Players:GetPlayers()) do
         if isAimable(player) then
-            local part = getAimPart(player.Character)
+            local part = getAimPart(player.Character, cfg.Part)
             if part then
-                local screenPos, onScreen = camera:WorldToViewportPoint(part.Position)
-                if onScreen and screenPos.Z > 0 then
-                    local screenDistance = (Vector2.new(screenPos.X, screenPos.Y) - anchor).Magnitude
-                    if screenDistance <= radius then
-                        if hasLineOfSight(cameraPos, player.Character, part) then
-                            local worldDistance = (part.Position - root.Position).Magnitude
-                            local score = screenDistance + worldDistance * 0.05
-                            if score < bestScore then
-                                bestScore = score
-                                bestPlayer = player
-                                bestPart = part
-                            end
-                        end
+                if hasLineOfSight(cameraPos, player.Character, part) then
+                    local worldDistance = (part.Position - root.Position).Magnitude
+                    if worldDistance < bestScore then
+                        bestScore = worldDistance
+                        bestPlayer = player
+                        bestPart = part
                     end
                 end
             end
@@ -330,6 +358,13 @@ local function computeAim(cfg, weapon)
     end
     local worldOffset = root.CFrame:VectorToWorldSpace(Vector3.new(cfg.X, cfg.Y, cfg.Z))
     local predicted = partPos + horizontal + vertical + worldOffset
+
+    DebugState.lastTarget = bestPlayer
+    DebugState.lastTargetPart = bestPart
+    DebugState.lastAimPos = predicted
+    DebugState.lastDistance = distanceToTarget
+    DebugState.lastVelocity = velocity
+    DebugState.lastWeapon = weapon
 
     return CFrame.new(predicted), predicted, bestPlayer, bestPart
 end
@@ -380,6 +415,434 @@ task.spawn(function()
         task.wait(math.max(0.01, math.min(KnifeConfig.SimTimer, GunConfig.SimTimer) / 1000))
     end
 end)
+
+-- ============================================================================
+-- DEBUG / TESTING + CONFIG MANAGER
+-- ============================================================================
+
+local CONFIG_FOLDER = "Krici/configs"
+local AUTOLOAD_FILE = CONFIG_FOLDER .. "/autoload.txt"
+local ALL_CONFIGS = {
+    Knife = KnifeConfig,
+    Gun = GunConfig,
+    Visuals = VisualsConfig,
+    Debug = DebugConfig,
+}
+
+local function debugLog(text)
+    local line = tostring(text)
+    print("[Krici][debug] " .. line)
+    table.insert(DebugState.logLines, 1, line)
+    while #DebugState.logLines > 4 do
+        table.remove(DebugState.logLines)
+    end
+end
+
+local function getDebugFolder()
+    if DebugState.folder and DebugState.folder.Parent then return DebugState.folder end
+    local ok, folder = pcall(function()
+        local f = Instance.new("Folder")
+        f.Name = "KriciDebug"
+        f.Parent = workspace
+        return f
+    end)
+    if ok then
+        DebugState.folder = folder
+        return folder
+    end
+    return nil
+end
+
+-- Draws a line in the world between each point pair. Parts clear after Duration.
+local function spawnTracer(points, color, duration)
+    local folder = getDebugFolder()
+    if not folder or #points < 2 then return end
+    for i = 1, #points - 1 do
+        local a, b = points[i], points[i + 1]
+        local length = (b - a).Magnitude
+        if length > 0.05 then
+            pcall(function()
+                local mid = (a + b) / 2
+                local dir = (b - a).Unit
+                local up = Vector3.new(0, 1, 0)
+                if math.abs(dir.Y) > 0.99 then up = Vector3.new(1, 0, 0) end
+                local part = Instance.new("Part")
+                part.Name = "KriciTracer"
+                part.Anchored = true
+                part.CanCollide = false
+                part.CanQuery = false
+                part.CanTouch = false
+                part.Material = Enum.Material.Neon
+                part.Color = color
+                part.Transparency = 0.25
+                part.Size = Vector3.new(0.12, 0.12, length)
+                part.CFrame = CFrame.lookAt(mid, mid + dir, up)
+                part.Parent = folder
+                task.delay(duration, function()
+                    pcall(function() part:Destroy() end)
+                end)
+            end)
+        end
+    end
+end
+
+local function makeArcPoints(fromPos, toPos, sag)
+    local points = {}
+    local count = 14
+    for i = 0, count do
+        local t = i / count
+        local pos = fromPos:Lerp(toPos, t)
+        pos = pos - Vector3.new(0, sag * 4 * t * (1 - t), 0)
+        points[#points + 1] = pos
+    end
+    return points
+end
+
+local function getShotOrigin()
+    local weapon = getKnife() or getGun()
+    local handle = weapon and weapon:FindFirstChild("Handle")
+    if handle and handle:IsA("BasePart") then return handle.Position end
+    local character = getCharacter()
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if root then return root.Position end
+    return Vector3.new(0, 0, 0)
+end
+
+-- Called from the namecall hook after the aim args are rewritten.
+local function debugRecordShot(weaponKind, remoteName, aimPos)
+    local origin = getShotOrigin()
+    local target = DebugState.lastTarget
+    local targetName = target and target.Name or "none"
+    local role = target and roleOf and roleOf(target) or "?"
+    local dist = (aimPos - origin).Magnitude
+    local speed = DebugState.lastVelocity and DebugState.lastVelocity.Magnitude or 0
+    local info = string.format("%s %s -> %s (%s) | dist %.1f | targetSpeed %.1f | ping %.0f ms",
+        string.upper(weaponKind), tostring(remoteName), targetName, tostring(role), dist, speed,
+        (pingOneWay or 0) * 2000)
+    debugLog(info)
+    if weaponKind == "gun" then
+        if DebugConfig.GunTracer then
+            spawnTracer({ origin, aimPos }, Color3.fromRGB(250, 220, 80), 1.2)
+        end
+        -- Local check: is the aim point behind a wall?
+        pcall(function()
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.IgnoreWater = true
+            local ignored = {}
+            local character = getCharacter()
+            if character then ignored[#ignored + 1] = character end
+            if target and target.Character then ignored[#ignored + 1] = target.Character end
+            params.FilterDescendantsInstances = ignored
+            local result = workspace:Raycast(origin, aimPos - origin, params)
+            if result then
+                debugLog("GUN blocked by " .. result.Instance:GetFullName())
+            else
+                debugLog("GUN path clear")
+            end
+        end)
+    else
+        if DebugConfig.KnifeTracer then
+            -- Knife arc preview: 12 studs of sag is a visual guess only.
+            spawnTracer(makeArcPoints(origin, aimPos, 2), Color3.fromRGB(80, 220, 250), 1.2)
+        end
+    end
+end
+
+local function clearTrail(key)
+    local part = DebugState.trails[key]
+    if part then
+        pcall(function()
+            for _, child in ipairs(part:GetChildren()) do
+                if child:IsA("Trail") or child:IsA("Attachment") then child:Destroy() end
+            end
+        end)
+        DebugState.trails[key] = nil
+    end
+end
+
+local function setTrail(key, root, color)
+    local current = DebugState.trails[key]
+    if current == root then return end
+    if current then clearTrail(key) end
+    if not root then return end
+    pcall(function()
+        local a0 = Instance.new("Attachment")
+        a0.Name = "KriciTrailA"
+        a0.Position = Vector3.new(0, 0.9, 0)
+        a0.Parent = root
+        local a1 = Instance.new("Attachment")
+        a1.Name = "KriciTrailB"
+        a1.Position = Vector3.new(0, -0.9, 0)
+        a1.Parent = root
+        local trail = Instance.new("Trail")
+        trail.Name = "KriciTrail"
+        trail.Attachment0 = a0
+        trail.Attachment1 = a1
+        trail.Lifetime = 1.6
+        trail.MinLength = 0
+        trail.FaceCamera = true
+        trail.WidthScale = NumberSequence.new(0.7)
+        trail.Transparency = NumberSequence.new(0.2)
+        trail.Color = ColorSequence.new(color)
+        trail.Parent = root
+        DebugState.trails[key] = root
+    end)
+end
+
+local function ensureDebugLabel()
+    if DebugState.label and DebugState.label.Parent then return DebugState.label end
+    local ok = pcall(function()
+        local parent = LocalPlayer:WaitForChild("PlayerGui")
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "KriciDebug"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 997
+        gui.Parent = parent
+        local label = Instance.new("TextLabel")
+        label.Name = "Info"
+        label.BackgroundTransparency = 0.35
+        label.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
+        label.TextColor3 = Color3.fromRGB(240, 240, 245)
+        label.Font = Enum.Font.Code
+        label.TextSize = 12
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextYAlignment = Enum.TextYAlignment.Top
+        label.Position = UDim2.fromOffset(12, 110)
+        label.Size = UDim2.fromOffset(360, 96)
+        label.Text = ""
+        label.Parent = gui
+        DebugState.gui = gui
+        DebugState.label = label
+    end)
+    if not ok then return nil end
+    return DebugState.label
+end
+
+local function updateDebug()
+    local d = DebugConfig
+    local anyOn = d.GunTracer or d.KnifeTracer or d.LocalTrail or d.TargetTrail
+    local character = LocalPlayer.Character
+    local myRoot = character and character:FindFirstChild("HumanoidRootPart")
+
+    if d.LocalTrail and myRoot then
+        setTrail("Local", myRoot, Color3.fromRGB(242, 242, 245))
+    else
+        clearTrail("Local")
+    end
+
+    local target = DebugState.lastTarget
+    local targetChar = target and target.Character
+    local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+    if d.TargetTrail and targetRoot and target.Parent then
+        setTrail("Target", targetRoot, Color3.fromRGB(255, 120, 170))
+    else
+        clearTrail("Target")
+    end
+
+    if not anyOn then
+        if DebugState.label then DebugState.label.Text = "" end
+        return
+    end
+
+    local label = ensureDebugLabel()
+    if not label then return end
+    local lines = {}
+    if target and target.Parent then
+        local role = roleOf and roleOf(target) or "?"
+        lines[#lines + 1] = string.format("TARGET %s [%s] | dist %.1f | speed %.1f studs/s",
+            target.Name, tostring(role), DebugState.lastDistance or 0,
+            DebugState.lastVelocity and DebugState.lastVelocity.Magnitude or 0)
+    else
+        lines[#lines + 1] = "TARGET none"
+    end
+    lines[#lines + 1] = string.format("PING %.0f ms | part %s", (pingOneWay or 0) * 2000, tostring(DebugState.lastWeapon or "-"))
+    for _, logLine in ipairs(DebugState.logLines) do
+        lines[#lines + 1] = logLine
+    end
+    label.Text = table.concat(lines, "\n")
+end
+
+-- Presets (baseline, normal avatars only). Part + prediction + offsets only.
+local PRESET_BASE = {
+    Part = "UpperTorso", SimTimer = 65, Interval = 500,
+    PredictPing = true, PredictJump = true, PredictLag = false, PrioritizePing = true,
+    H = 100, V = 100, X = 0, Y = 0, Z = 0,
+}
+
+local function preset(overrides)
+    local out = {}
+    for k, v in pairs(PRESET_BASE) do out[k] = v end
+    for k, v in pairs(overrides or {}) do out[k] = v end
+    return out
+end
+
+local KnifePresets = {
+    { name = "K-01 Base", p = preset({}) },
+    { name = "K-02 NoPing", p = preset({ PredictPing = false }) },
+    { name = "K-03 PingOnly", p = preset({ PredictJump = false, V = 0 }) },
+    { name = "K-04 Fixed50ms", p = preset({ PrioritizePing = false }) },
+    { name = "K-05 +Lag60ms", p = preset({ PredictLag = true }) },
+    { name = "K-06 H150", p = preset({ H = 150 }) },
+    { name = "K-07 H60", p = preset({ H = 60 }) },
+    { name = "K-08 Head", p = preset({ Part = "Head" }) },
+    { name = "K-09 Y+2", p = preset({ Y = 2 }) },
+    { name = "K-10 Head+Lead", p = preset({ Part = "Head", H = 130, V = 130, PredictLag = true }) },
+    { name = "K-11 FastSample", p = preset({ SimTimer = 25, Interval = 160 }) },
+    { name = "K-12 SlowSample", p = preset({ SimTimer = 100, Interval = 800 }) },
+}
+
+local GunPresets = {
+    { name = "G-01 Base", p = preset({}) },
+    { name = "G-02 NoPing", p = preset({ PredictPing = false }) },
+    { name = "G-03 PingOnly", p = preset({ PredictJump = false, V = 0 }) },
+    { name = "G-04 Fixed50ms", p = preset({ PrioritizePing = false }) },
+    { name = "G-05 +Lag60ms", p = preset({ PredictLag = true }) },
+    { name = "G-06 H150", p = preset({ H = 150 }) },
+    { name = "G-07 H60", p = preset({ H = 60 }) },
+    { name = "G-08 Head", p = preset({ Part = "Head" }) },
+    { name = "G-09 Head+Lead", p = preset({ Part = "Head", H = 130, V = 130, PredictLag = true }) },
+    { name = "G-10 FastSample", p = preset({ SimTimer = 25, Interval = 160 }) },
+    { name = "G-11 Y-1", p = preset({ Y = -1 }) },
+    { name = "G-12 Jump+100", p = preset({ PredictJump = true, V = 150, PredictLag = false }) },
+}
+
+local function applyPreset(cfg, presetData)
+    for key, value in pairs(presetData) do
+        if cfg[key] ~= nil then cfg[key] = value end
+    end
+    refreshUI()
+end
+
+-- Config files: plain text under the executor workspace folder.
+local function sanitizeName(name)
+    local clean = string.gsub(tostring(name or ""), "[^%w_%-]", "_")
+    if clean == "" then clean = "default" end
+    return clean
+end
+
+local function configPath(name)
+    return CONFIG_FOLDER .. "/" .. sanitizeName(name) .. ".txt"
+end
+
+local function configIOAvailable()
+    return type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+end
+
+local function saveCurrentConfig(name)
+    if not configIOAvailable() then
+        debugLog("Config: executor has no file functions")
+        return false
+    end
+    name = sanitizeName(name)
+    local lines = {}
+    for section, cfg in pairs(ALL_CONFIGS) do
+        for key, value in pairs(cfg) do
+            local kind = type(value)
+            if kind == "boolean" then
+                lines[#lines + 1] = section .. "." .. key .. "=" .. tostring(value)
+            elseif kind == "number" then
+                lines[#lines + 1] = section .. "." .. key .. "=" .. tostring(value)
+            elseif kind == "string" then
+                lines[#lines + 1] = section .. "." .. key .. '="' .. value .. '"'
+            end
+        end
+    end
+    table.sort(lines)
+    local ok = pcall(function()
+        if type(makefolder) == "function" then
+            pcall(makefolder, "Krici")
+            pcall(makefolder, CONFIG_FOLDER)
+        end
+        writefile(configPath(name), table.concat(lines, "\n"))
+    end)
+    if not ok then
+        debugLog("Config save failed: " .. name)
+        return false
+    end
+    GlobalConfig.ConfigName = name
+    if GlobalConfig.AutoLoad then
+        pcall(function() writefile(AUTOLOAD_FILE, name) end)
+    end
+    refreshUI()
+    debugLog("Config saved: " .. name)
+    return true
+end
+
+local function loadConfigByName(name)
+    if not configIOAvailable() then
+        debugLog("Config: executor has no file functions")
+        return false
+    end
+    name = sanitizeName(name)
+    if not isfile(configPath(name)) then
+        debugLog("Config not found: " .. name)
+        return false
+    end
+    local okRead, content = pcall(readfile, configPath(name))
+    if not okRead or type(content) ~= "string" then
+        debugLog("Config read failed: " .. name)
+        return false
+    end
+    for line in string.gmatch(content, "[^\r\n]+") do
+        local section, key, raw = string.match(line, "^([%w_]+)%.([%w_]+)=(.*)$")
+        local cfg = section and ALL_CONFIGS[section]
+        if cfg and cfg[key] ~= nil then
+            local value = nil
+            if raw == "true" then
+                value = true
+            elseif raw == "false" then
+                value = false
+            elseif tonumber(raw) then
+                value = tonumber(raw)
+            else
+                local str = string.match(raw, '^"(.*)"$')
+                if str then value = str end
+            end
+            if value ~= nil and type(value) == type(cfg[key]) then
+                cfg[key] = value
+            end
+        end
+    end
+    GlobalConfig.ConfigName = name
+    refreshUI()
+    debugLog("Config loaded: " .. name)
+    return true
+end
+
+local function deleteConfig(name)
+    if not configIOAvailable() then return false end
+    name = sanitizeName(name)
+    if isfile(configPath(name)) then
+        pcall(delfile, configPath(name))
+        debugLog("Config deleted: " .. name)
+        return true
+    end
+    debugLog("Config not found: " .. name)
+    return false
+end
+
+local function readAutoLoad()
+    if not configIOAvailable() or not isfile(AUTOLOAD_FILE) then return nil end
+    local ok, content = pcall(readfile, AUTOLOAD_FILE)
+    if ok and type(content) == "string" then
+        local name = string.match(content, "([^\r\n]+)")
+        if name and name ~= "" then return name end
+    end
+    return nil
+end
+
+local function writeAutoLoad(name)
+    if not configIOAvailable() then return end
+    if GlobalConfig.AutoLoad then
+        pcall(function() writefile(AUTOLOAD_FILE, sanitizeName(name)) end)
+    else
+        pcall(function()
+            if isfile(AUTOLOAD_FILE) then writefile(AUTOLOAD_FILE, "") end
+        end)
+    end
+end
 
 -- ============================================================================
 -- HOOKS
@@ -574,6 +1037,7 @@ local function namecallHook(self, ...)
                 local remoteName = ""
                 pcall(function() remoteName = self.Name end)
                 pcall(rewriteAimArgs, args, args.n, aimCFrame, aimPos, weaponKind, remoteName)
+                pcall(debugRecordShot, weaponKind, remoteName, aimPos)
             end
         end
     end
@@ -890,7 +1354,7 @@ local function updateRoles()
     end
 end
 
-local function roleOf(player)
+roleOf = function(player)
     if player == RoleState.murderer then return "Murderer" end
     if player == RoleState.gunHolder then
         if player == RoleState.sheriff then return "Sheriff" end
@@ -985,7 +1449,8 @@ local function resolveGuiParent()
     return guiParent
 end
 
-local ESP = { gui = nil, folder = nil, entries = {}, highlights = {}, lastRoleUpdate = 0 }
+local ESP = { gui = nil, folder = nil, entries = {}, highlights = {}, gunHighlights = {}, lastRoleUpdate = 0 }
+local getEntry
 
 local SKELETON_R15 = {
     { "Head", "UpperTorso" },
@@ -1010,6 +1475,145 @@ local SKELETON_R6 = {
     { "Torso", "Left Leg" },
     { "Torso", "Right Leg" },
 }
+
+-- Dropped gun scanner ---------------------------------------------------------
+local DroppedGuns = { list = {}, lastScan = 0 }
+
+local function isHeldByPlayer(obj)
+    local parent = obj.Parent
+    while parent and parent ~= workspace do
+        if Players:GetPlayerFromCharacter(parent) then return true end
+        parent = parent.Parent
+    end
+    return false
+end
+
+local function getDroppedGunPart(obj)
+    if obj:IsA("BasePart") then return obj end
+    if obj:IsA("Model") then
+        local p = obj.PrimaryPart or obj:FindFirstChild("Handle", true)
+        if p and p:IsA("BasePart") then return p end
+        return obj:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart")
+end
+
+-- A gun is "dropped" when it is in workspace and not inside a character.
+local function scanDroppedGuns(now)
+    if now - DroppedGuns.lastScan < 0.35 then return end
+    DroppedGuns.lastScan = now
+    local list = {}
+    pcall(function()
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("Tool") then
+                if isGunTool(obj) and not isHeldByPlayer(obj) then
+                    list[#list + 1] = obj
+                end
+            elseif obj:IsA("Model") and not Players:GetPlayerFromCharacter(obj) then
+                local lname = string.lower(obj.Name)
+                if (string.find(lname, "gun", 1, true) or string.find(lname, "revolver", 1, true)) and not isHeldByPlayer(obj) then
+                    if getDroppedGunPart(obj) then list[#list + 1] = obj end
+                end
+            end
+        end
+    end)
+    DroppedGuns.list = list
+end
+
+local function clearGunHighlight(obj)
+    local hl = ESP.gunHighlights[obj]
+    if hl then
+        pcall(function() hl:Destroy() end)
+        ESP.gunHighlights[obj] = nil
+    end
+end
+
+local function applyGunHighlight(obj, part, color)
+    local hl = ESP.gunHighlights[obj]
+    if hl and (hl.Parent == nil) then
+        hl = nil
+        ESP.gunHighlights[obj] = nil
+    end
+    if not hl then
+        local ok, created = pcall(function()
+            local h = Instance.new("Highlight")
+            h.Name = "KriciGunChams"
+            h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            h.FillTransparency = 0.35
+            h.OutlineTransparency = 0.05
+            if obj:IsA("Model") then
+                h.Adornee = obj
+                h.Parent = obj
+            else
+                h.Adornee = part
+                h.Parent = part
+            end
+            return h
+        end)
+        if not ok then return end
+        hl = created
+        ESP.gunHighlights[obj] = hl
+    end
+    hl.FillColor = color
+    hl.OutlineColor = color
+end
+
+local function updateDroppedGunVisuals(v, camera, viewport, myPos)
+    if not (v.GunESP or v.GunChams) then
+        for obj in pairs(ESP.gunHighlights) do clearGunHighlight(obj) end
+        return
+    end
+    local active = {}
+    local color = Color3.fromRGB(250, 220, 80)
+    for _, obj in ipairs(DroppedGuns.list) do
+        if obj.Parent then
+            local part = getDroppedGunPart(obj)
+            if part then
+                if v.GunChams then
+                    applyGunHighlight(obj, part, color)
+                    active[obj] = true
+                end
+                if v.GunESP then
+                    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+                    local visible = false
+                    for xi = -1, 1, 2 do
+                        for yi = -1, 1, 2 do
+                            for zi = -1, 1, 2 do
+                                local cornerPos = part.CFrame * Vector3.new(xi * part.Size.X / 2, yi * part.Size.Y / 2, zi * part.Size.Z / 2)
+                                local sp = camera:WorldToViewportPoint(cornerPos)
+                                if sp.Z > 0 then
+                                    visible = true
+                                    if sp.X < minX then minX = sp.X end
+                                    if sp.X > maxX then maxX = sp.X end
+                                    if sp.Y < minY then minY = sp.Y end
+                                    if sp.Y > maxY then maxY = sp.Y end
+                                end
+                            end
+                        end
+                    end
+                    if visible and maxX > 0 and maxY > 0 and minX < viewport.X and minY < viewport.Y then
+                        local entry = getEntry(obj)
+                        local centerX = (minX + maxX) / 2
+                        local boxW = math.max(24, maxX - minX)
+                        local boxH = math.max(24, maxY - minY)
+                        entry.box.Position = UDim2.fromOffset(centerX - boxW / 2, (minY + maxY) / 2 - boxH / 2)
+                        entry.box.Size = UDim2.fromOffset(boxW, boxH)
+                        entry.boxStroke.Color = color
+                        entry.box.Visible = true
+                        local dist = math.floor((part.Position - myPos).Magnitude + 0.5)
+                        entry.gunTag.Text = "DROPPED GUN · " .. tostring(dist) .. " studs"
+                        entry.gunTag.TextColor3 = color
+                        entry.gunTag.Position = UDim2.fromOffset(centerX, (minY + maxY) / 2 - boxH / 2 - 2)
+                        entry.gunTag.Visible = true
+                    end
+                end
+            end
+        end
+    end
+    for obj in pairs(ESP.gunHighlights) do
+        if not active[obj] then clearGunHighlight(obj) end
+    end
+end
 
 local function ensureVisualGui()
     if ESP.gui and ESP.gui.Parent then return true end
@@ -1049,7 +1653,7 @@ local function makeEspLabel(parent)
     }, parent)
 end
 
-local function getEntry(player)
+getEntry = function(player)
     local entry = ESP.entries[player]
     if entry then return entry end
     entry = {}
@@ -1139,6 +1743,7 @@ local function updateVisuals()
     if not anyOn or not camera or not myRoot then
         for _, entry in pairs(ESP.entries) do hideEntry(entry) end
         for player in pairs(ESP.highlights) do clearHighlight(player) end
+        for obj in pairs(ESP.gunHighlights) do clearGunHighlight(obj) end
         return
     end
 
@@ -1158,14 +1763,13 @@ local function updateVisuals()
             if pchar and humanoid and humanoid.Health > 0 and proot then
                 local role = roleOf(player)
                 local color = RoleColors[role] or RoleColors.Innocent
-                local isGunHolder = (RoleState.gunHolder == player)
 
-                if v.Chams or (v.GunChams and isGunHolder) then
+                if v.Chams then
                     applyHighlight(player, pchar, color)
                     activeHighlights[player] = true
                 end
 
-                local needEntry = v.Names or v.Distance or v.Skeleton or v.Box or (v.GunESP and isGunHolder)
+                local needEntry = v.Names or v.Distance or v.Skeleton or v.Box
                 if needEntry then
                     local okBox, cf, size = pcall(function() return pchar:GetBoundingBox() end)
                     if okBox and cf and size then
@@ -1243,16 +1847,6 @@ local function updateVisuals()
                                 end
                             end
 
-                            if v.GunESP and isGunHolder then
-                                entry.gunBox.Position = UDim2.fromOffset(minX - 3, minY - 3)
-                                entry.gunBox.Size = UDim2.fromOffset(boxW + 6, boxH + 6)
-                                entry.gunBoxStroke.Color = color
-                                entry.gunBox.Visible = true
-                                entry.gunTag.Text = "GUN - " .. player.Name
-                                entry.gunTag.TextColor3 = color
-                                entry.gunTag.Position = UDim2.fromOffset(centerX, minY - 20)
-                                entry.gunTag.Visible = true
-                            end
                         end
                     end
                 end
@@ -1263,6 +1857,9 @@ local function updateVisuals()
     for player in pairs(ESP.highlights) do
         if not activeHighlights[player] then clearHighlight(player) end
     end
+
+    scanDroppedGuns(now)
+    updateDroppedGunVisuals(v, camera, viewport, myPos)
 end
 
 -- ============================================================================
@@ -1461,10 +2058,11 @@ local function buildUI()
     local navs = {
         makeNavTile(64, false),
         makeNavTile(104, true),
+        makeNavTile(144, true),
     }
 
     new("TextLabel", {
-        Text = "v1.3",
+        Text = "v1.4",
         Font = Enum.Font.Gotham,
         TextSize = 9,
         TextColor3 = Theme.TextMuted,
@@ -1646,9 +2244,7 @@ local function buildUI()
             }, pill)
             corner(knob, 7)
 
-            pill.Activated:Connect(function()
-                state = not state
-                cfg[key] = state
+            local function paintToggle()
                 TweenService:Create(pill, TweenInfo.new(0.12), {
                     BackgroundColor3 = state and Theme.Accent or Theme.Off,
                 }):Play()
@@ -1656,7 +2252,64 @@ local function buildUI()
                     BackgroundColor3 = state and Theme.Dark or Color3.fromRGB(150, 150, 160),
                     Position = state and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
                 }):Play()
+            end
+
+            pill.Activated:Connect(function()
+                state = not state
+                cfg[key] = state
+                if cfg == GlobalConfig and key == "AutoLoad" then
+                    writeAutoLoad(GlobalConfig.ConfigName)
+                end
+                paintToggle()
             end)
+
+            Refreshers[#Refreshers + 1] = function()
+                local nowState = cfg[key] and true or false
+                if nowState ~= state then
+                    state = nowState
+                    paintToggle()
+                end
+            end
+        end
+
+        function api.addButton(titleText, descText, callback)
+            local cardFrame = api.addCard(titleText, descText)
+            local click = new("TextButton", {
+                Text = "",
+                AutoButtonColor = false,
+                Size = UDim2.new(1, 0, 1, 0),
+                BackgroundTransparency = 1,
+            }, cardFrame)
+            click.Activated:Connect(function()
+                pcall(callback)
+            end)
+        end
+
+        function api.addTextBox(tableRef, key, cardTitle, descText)
+            local cardFrame = api.addCard(cardTitle, descText)
+            local box = new("TextBox", {
+                Text = tostring(tableRef[key] or ""),
+                PlaceholderText = "config name",
+                Font = Enum.Font.Gotham,
+                TextSize = 11,
+                TextColor3 = Theme.Text,
+                PlaceholderColor3 = Theme.TextMuted,
+                BackgroundColor3 = Color3.fromRGB(30, 30, 35),
+                BorderSizePixel = 0,
+                ClearTextOnFocus = false,
+                AnchorPoint = Vector2.new(1, 0.5),
+                Position = UDim2.new(1, -14, 0.5, 0),
+                Size = UDim2.fromOffset(120, 24),
+            }, cardFrame)
+            corner(box, 5)
+            box.FocusLost:Connect(function()
+                tableRef[key] = box.Text
+            end)
+            Refreshers[#Refreshers + 1] = function()
+                if box.Text ~= tostring(tableRef[key] or "") then
+                    box.Text = tostring(tableRef[key] or "")
+                end
+            end
         end
 
         local function formatValue(value, step)
@@ -1756,6 +2409,14 @@ local function buildUI()
             end))
 
             applyVisual()
+
+            Refreshers[#Refreshers + 1] = function()
+                local nowValue = cfg[key]
+                if type(nowValue) == "number" and nowValue ~= value then
+                    value = nowValue
+                    applyVisual()
+                end
+            end
         end
 
         function api.finish()
@@ -1769,8 +2430,8 @@ local function buildUI()
     local function addAimSettings(pageApi, cfg, enableTitle, enableDesc)
         pageApi.addSection("Aim")
         pageApi.addToggle(cfg, "Enabled", enableTitle, enableDesc)
-        pageApi.addSlider(cfg, "FOV", "FOV Radius (px)", "Pick radius around your cursor.", 25, 800, 5)
-        pageApi.addSlider(cfg, "Aura", "Aura", "Adds pick radius: +10 px per point.", 0, 10, 1)
+        pageApi.addCard("Aim Mode: 360°", "No cursor FOV limit. Picks the nearest visible player.")
+        pageApi.addCard("Aim Part", "Default UpperTorso. Debug page presets can change it.")
 
         pageApi.addSection("Prediction")
         pageApi.addSlider(cfg, "SimTimer", "Sim Timer (ms)", "Target sample rate.", 10, 200, 5)
@@ -1810,14 +2471,53 @@ local function buildUI()
     espApi.addToggle(VisualsConfig, "Chams", "Chams", "Glow the player through walls.")
     espApi.finish()
 
-    -- Gun visuals page --------------------------------------------------------
-    local gunVisualApi = createPage("Gun Holder", "VISUALS", "Player with the gun: Sheriff blue, Hero yellow.", 112)
-    gunVisualApi.addSection("Gun Holder")
-    gunVisualApi.addToggle(VisualsConfig, "GunESP", "Gun Holder ESP", "Box and GUN tag on the player who holds the gun (Sheriff or Hero with the dropped gun).")
-    gunVisualApi.addToggle(VisualsConfig, "GunChams", "Gun Holder Chams", "Glow the player who holds the gun (Sheriff or Hero with the dropped gun).")
+    -- Dropped gun page --------------------------------------------------------
+    local gunVisualApi = createPage("Dropped Gun", "VISUALS", "Shows the gun only when it is on the ground.", 116)
+    gunVisualApi.addSection("Dropped Gun")
+    gunVisualApi.addToggle(VisualsConfig, "GunESP", "Dropped Gun ESP", "Box and DROPPED GUN tag on the gun while it lies on the ground.")
+    gunVisualApi.addToggle(VisualsConfig, "GunChams", "Dropped Gun Chams", "Glow the gun while it lies on the ground.")
     gunVisualApi.finish()
 
-    local pages = { knifeApi.page, gunApi.page, espApi.page, gunVisualApi.page }
+    -- Debug / Testing page ----------------------------------------------------
+    local debugApi = createPage("Debug / Testing", "TESTING", "Temporary tools to find the best aim values.", 152)
+    debugApi.addSection("Tracers")
+    debugApi.addToggle(DebugConfig, "GunTracer", "Gun Bullet Tracer", "Draw the line from your gun to the aim point after a shot.")
+    debugApi.addToggle(DebugConfig, "KnifeTracer", "Knife Projectile Tracer", "Draw an arc from your hand to the throw aim point.")
+    debugApi.addSection("Trails")
+    debugApi.addToggle(DebugConfig, "LocalTrail", "Local Player Trail", "Show your own movement path.")
+    debugApi.addToggle(DebugConfig, "TargetTrail", "Target Player Trail", "Show the movement path of the last aim target.")
+    debugApi.addSection("Readout")
+    debugApi.addCard("On-screen info", "Target, role, distance, target speed, ping and last shot logs.")
+    debugApi.addCard("Console logs", "Look for [Krici][debug] lines to see each shot and block check.")
+    debugApi.addSection("Knife Presets")
+    for _, item in ipairs(KnifePresets) do
+        local desc = string.format("Part %s | H %d V %d | ping %s | jump %s | lag %s",
+            item.p.Part, item.p.H, item.p.V, tostring(item.p.PredictPing), tostring(item.p.PredictJump), tostring(item.p.PredictLag))
+        debugApi.addButton(item.name, desc, function() applyPreset(KnifeConfig, item.p) end)
+    end
+    debugApi.addSection("Gun Presets")
+    for _, item in ipairs(GunPresets) do
+        local desc = string.format("Part %s | H %d V %d | ping %s | jump %s | lag %s",
+            item.p.Part, item.p.H, item.p.V, tostring(item.p.PredictPing), tostring(item.p.PredictJump), tostring(item.p.PredictLag))
+        debugApi.addButton(item.name, desc, function() applyPreset(GunConfig, item.p) end)
+    end
+    debugApi.finish()
+
+    -- Configs page ------------------------------------------------------------
+    local configApi = createPage("Configs", "HUB", "Save and load all hub settings. Files go to Krici/configs/.", 76)
+    configApi.addSection("Config File")
+    configApi.addTextBox(GlobalConfig, "ConfigName", "Config Name", "File name for Save, Load and Delete.")
+    configApi.addToggle(GlobalConfig, "AutoLoad", "Auto-Load on Inject", "Load this config when Krici starts.")
+    configApi.addSection("Actions")
+    configApi.addButton("Save Config", "Write all hub settings to the config folder.", function() saveCurrentConfig(GlobalConfig.ConfigName) end)
+    configApi.addButton("Load Config", "Read settings from the named config file.", function() loadConfigByName(GlobalConfig.ConfigName) end)
+    configApi.addButton("Delete Config", "Remove the named config file from the folder.", function() deleteConfig(GlobalConfig.ConfigName) end)
+    configApi.addSection("Notes")
+    configApi.addCard("Saved data", "Knife, Gun, Visuals and Debug settings. Presets are not saved.")
+    configApi.addCard("Folder", "Executor workspace folder: Krici/configs/")
+    configApi.finish()
+
+    local pages = { knifeApi.page, gunApi.page, espApi.page, gunVisualApi.page, debugApi.page, configApi.page }
 
     -- Menus ------------------------------------------------------------------
     local function makeMenuItem(labelText, y)
@@ -1858,6 +2558,7 @@ local function buildUI()
     local TabDefs = {
         { name = "Combat", caption = "Krici hub", items = { "Knife", "Gun" } },
         { name = "Visuals", caption = "Krici visuals", items = { "ESP", "Gun" } },
+        { name = "Testing", caption = "Krici debug", items = { "Debug", "Configs" } },
     }
 
     local sideItems = { {}, {} }
@@ -2006,6 +2707,15 @@ unload = function()
     ESP.folder = nil
     ESP.highlights = {}
     ESP.entries = {}
+    for obj in pairs(ESP.gunHighlights) do clearGunHighlight(obj) end
+    ESP.gunHighlights = {}
+    clearTrail("Local")
+    clearTrail("Target")
+    if DebugState.folder then pcall(function() DebugState.folder:Destroy() end) end
+    if DebugState.gui then pcall(function() DebugState.gui:Destroy() end) end
+    DebugState.folder = nil
+    DebugState.gui = nil
+    DebugState.label = nil
     if hookedNamecall and origNamecall then
         pcall(function()
             local mt = getrawmetatable(game)
@@ -2034,12 +2744,20 @@ if not okUI then
     warn("[Krici] UI error: " .. tostring(uiError))
 end
 
+local autoName = readAutoLoad()
+if autoName then
+    GlobalConfig.AutoLoad = true
+    loadConfigByName(autoName)
+    refreshUI()
+end
+
 track(RunService.RenderStepped:Connect(function()
     if not Running then return end
     pcall(updateVisuals)
+    pcall(updateDebug)
 end))
 
-print("[Krici] loaded | tabs=Combat,Visuals | menus=Knife,Gun,ESP,GunVisuals | hooks: namecall=" .. tostring(hookedNamecall))
+print("[Krici] loaded | tabs=Combat,Visuals,Testing | menus=Knife,Gun,ESP,Gun,DroppedGun,Debug,Configs | aim=360 | hooks: namecall=" .. tostring(hookedNamecall))
 task.delay(3, function()
     print("[Krici] roles | serverRoleRemotes=" .. tostring(#RoleState.dataRemotes) .. " | module=" .. tostring(RoleState.module ~= nil) .. " | serverData=" .. tostring(RoleState.hasServerData))
 end)
