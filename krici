@@ -1,9 +1,9 @@
 --[[
-    Krici - standalone MM2 combat hub (Krici v1.2)
+    Krici - standalone MM2 combat hub (Krici v1.3)
     Theme : black with whitish accent
-    Tabs  : Combat (Knife, Gun) | Visuals (ESP, Gun)
+    Tabs  : Combat (Knife, Gun) | Visuals (ESP, Gun Holder)
     Values: same as ODH Aim "Revert" (Config 3 - Anti-Tryhard). All editable.
-    Hooks : __namecall (knife throw + gun shoot remotes) + WeaponService aim target.
+    Hooks : __namecall (knife throw + gun shoot remotes).
     Roles : server round data (all players, from round start) + tool fallback.
             Knife tool = Murderer, Gun tool = Sheriff, gun moved to another
             player = Hero, everyone else = Innocent.
@@ -451,7 +451,8 @@ local function nearTargetOrigin(aimPos)
 end
 
 -- Rewrites remote arguments so the throw / shot goes to the predicted target.
-local function rewriteAimArgs(args, count, aimCFrame, aimPos, weaponKind)
+local function rewriteAimArgs(args, count, aimCFrame, aimPos, weaponKind, remoteName)
+    if count == 0 then return false end
     local character = getCharacter()
     local root = character and character:FindFirstChild("HumanoidRootPart")
     local origin = getWeaponOrigin(root)
@@ -462,12 +463,8 @@ local function rewriteAimArgs(args, count, aimCFrame, aimPos, weaponKind)
     else
         direction = direction.Unit
     end
-    local shotDirection = aimPos - originPos
-    if shotDirection.Magnitude < 0.01 then
-        shotDirection = Vector3.new(0, -1, 0)
-    else
-        shotDirection = shotDirection.Unit
-    end
+    local isKnife = (weaponKind == "knife")
+    local lname = string.lower(tostring(remoteName or ""))
 
     local function aimValue(index)
         local value = args[index]
@@ -492,23 +489,48 @@ local function rewriteAimArgs(args, count, aimCFrame, aimPos, weaponKind)
         return false
     end
 
+    -- Knife: FlingKnife(targetCFrame, originPosition). Keep the real origin.
+    if isKnife and string.find(lname, "fling", 1, true) then
+        local first = args[1]
+        if typeof(first) == "CFrame" then
+            args[1] = aimCFrame
+            return true
+        elseif typeof(first) == "Vector3" then
+            args[1] = aimPos
+            return true
+        end
+        return false
+    end
+
     if count == 1 then
         return aimValue(1)
     end
     local firstType, secondType = typeof(args[1]), typeof(args[2])
     if firstType == "CFrame" and secondType == "CFrame" then
-        -- (origin CFrame, target CFrame): move the origin next to the target.
-        args[1] = CFrame.new(originPos, aimPos)
-        args[2] = aimCFrame
+        if isKnife then
+            -- Throw(originCFrame, targetCFrame): keep the hand origin.
+            args[2] = aimCFrame
+        else
+            -- Shot(originCFrame, targetCFrame): start the ray above the target.
+            args[1] = CFrame.new(originPos, aimPos)
+            args[2] = aimCFrame
+        end
         return true
     end
     if firstType == "CFrame" and secondType == "Vector3" then
         local second = args[2]
-        args[1] = CFrame.new(originPos, aimPos)
+        local newSecond
         if second.Magnitude <= 5 then
-            args[2] = shotDirection * math.max(second.Magnitude, 0.05)
+            newSecond = direction * math.max(second.Magnitude, 0.05)
         else
-            args[2] = aimPos
+            newSecond = aimPos
+        end
+        if isKnife then
+            -- Throw(originCFrame, targetPosition): keep the hand origin.
+            args[2] = newSecond
+        else
+            args[1] = CFrame.new(originPos, aimPos)
+            args[2] = newSecond
         end
         return true
     end
@@ -534,20 +556,38 @@ local function resolveAimRemote(object)
     return nil, nil
 end
 
+-- Calls the real method through the object index. Do not use origNamecall
+-- for remote calls: on some executors it fails when an argument is a CFrame.
 local function namecallHook(self, ...)
     local method = getnamecallmethod()
-    if method == "FireServer" or method == "InvokeServer" then
+    if type(method) ~= "string" then
+        return origNamecall(self, ...)
+    end
+    local isRemoteCall = (method == "FireServer" or method == "InvokeServer")
+    local args = nil
+    if isRemoteCall then
+        args = table.pack(...)
         local okRemote, cfg, weaponKind = pcall(resolveAimRemote, self)
         if okRemote and cfg then
             local okAim, aimCFrame, aimPos = pcall(computeAim, cfg, weaponKind)
             if okAim and aimCFrame and aimPos then
-                local args = table.pack(...)
-                if rewriteAimArgs(args, args.n, aimCFrame, aimPos, weaponKind) then
-                    -- Send the edited arguments through the original namecall.
-                    return origNamecall(self, table.unpack(args, 1, args.n))
-                end
+                local remoteName = ""
+                pcall(function() remoteName = self.Name end)
+                pcall(rewriteAimArgs, args, args.n, aimCFrame, aimPos, weaponKind, remoteName)
             end
         end
+    end
+    if typeof(self) == "Instance" then
+        local fn = self[method]
+        if type(fn) == "function" then
+            if args then
+                return fn(self, table.unpack(args, 1, args.n))
+            end
+            return fn(self, ...)
+        end
+    end
+    if args then
+        return origNamecall(self, table.unpack(args, 1, args.n))
     end
     return origNamecall(self, ...)
 end
@@ -561,93 +601,56 @@ if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" 
     end)
 end
 
--- WeaponService (ReplicatedStorage.ClientServices.WeaponService) gives the
--- mouse target CFrame / position to the native knife client. Hook it if present.
-local serviceHooks = {}
-local serviceHookReady = false
-
-local function installWeaponServiceHook()
-    local ok, result = pcall(function()
-        local clientServices = ReplicatedStorage:FindFirstChild("ClientServices")
-        if not clientServices then return false end
-        local module = clientServices:FindFirstChild("WeaponService")
-        if not module or not module:IsA("ModuleScript") then return false end
-        local svc = require(module)
-        if type(svc) ~= "table" then return false end
-        if svc.__kriciPatched then return true end
-        svc.__kriciPatched = true
-        for _, key in ipairs({ "GetMouseTargetCFrame", "GetTargetPosition" }) do
-            local raw = svc[key]
-            if type(raw) == "function" then
-                serviceHooks[#serviceHooks + 1] = { svc = svc, key = key, raw = raw }
-                svc[key] = function(...)
-                    local cfg, kind = nil, nil
-                    if KnifeConfig.Enabled and getKnife() then
-                        cfg, kind = KnifeConfig, "knife"
-                    elseif GunConfig.Enabled and getGun() then
-                        cfg, kind = GunConfig, "gun"
-                    end
-                    if cfg then
-                        local okAim, aimCFrame, aimPos = pcall(computeAim, cfg, kind)
-                        if okAim and aimCFrame and aimPos then
-                            if key == "GetTargetPosition" then return aimPos end
-                            return aimCFrame
-                        end
-                    end
-                    return raw(...)
-                end
-            end
-        end
-        return true
-    end)
-    if ok and result == true then
-        serviceHookReady = true
-        return true
-    end
-    return false
-end
-
-task.spawn(function()
-    for _ = 1, 20 do
-        if not Running then return end
-        if installWeaponServiceHook() then break end
-        task.wait(1)
-    end
-    print("[Krici] hooks | namecall=" .. tostring(hookedNamecall) .. " | weaponService=" .. tostring(serviceHookReady))
-end)
+print("[Krici] hooks | namecall=" .. tostring(hookedNamecall))
 
 -- ============================================================================
--- KILL AURA (knife only, no range limit)
+-- KILL AURA (knife only, auto stab the nearest player who is near)
 -- ============================================================================
+
+local AURA_RANGE = 10
 
 task.spawn(function()
     while Running do
-        local step = 0.05
+        local step = 0.08
         if KnifeConfig.KillAura then
-            local okAura = pcall(function()
+            pcall(function()
                 local character = getCharacter()
                 local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                local root = character and character:FindFirstChild("HumanoidRootPart")
                 local knife = getKnifeAnywhere()
-                if not knife or not character or not humanoid or humanoid.Health <= 0 then return end
+                if not knife or not root or not humanoid or humanoid.Health <= 0 then return end
                 if knife.Parent ~= character then
                     pcall(function() humanoid:EquipTool(knife) end)
                 end
-                local events = knife:FindFirstChild("Events")
-                local touch = (events and events:FindFirstChild("HandleTouched")) or knife:FindFirstChild("HandleTouched")
-                local stab = (events and events:FindFirstChild("KnifeStabbed")) or knife:FindFirstChild("KnifeStabbed")
-                if not touch and not stab then return end
+                local targetPart, bestDistance = nil, AURA_RANGE
                 for _, player in ipairs(Players:GetPlayers()) do
                     if isAimable(player) then
-                        local targetPart = player.Character:FindFirstChild("HumanoidRootPart") or getAimPart(player.Character)
-                        if targetPart and touch then
-                            pcall(function() touch:FireServer(targetPart) end)
-                        end
-                        if stab then
-                            pcall(function() stab:FireServer() end)
+                        local part = player.Character:FindFirstChild("HumanoidRootPart") or getAimPart(player.Character)
+                        if part then
+                            local distance = (part.Position - root.Position).Magnitude
+                            if distance <= bestDistance then
+                                bestDistance = distance
+                                targetPart = part
+                            end
                         end
                     end
                 end
-                step = 0.2
+                if not targetPart then return end
+                local stab = knife:FindFirstChild("KnifeStabbed", true)
+                local slash = knife:FindFirstChild("SlashStart", true)
+                local stabRemote = knife:FindFirstChild("Stab", true)
+                local touch = knife:FindFirstChild("HandleTouched", true)
+                if stab and stab:IsA("RemoteEvent") then
+                    pcall(function() stab:FireServer() end)
+                elseif slash and slash:IsA("RemoteEvent") then
+                    pcall(function() slash:FireServer() end)
+                elseif stabRemote and stabRemote:IsA("RemoteEvent") then
+                    pcall(function() stabRemote:FireServer("Down") end)
+                end
+                if touch and touch:IsA("RemoteEvent") then
+                    pcall(function() touch:FireServer(targetPart) end)
+                end
+                step = 0.35
             end)
         end
         task.wait(step)
@@ -688,8 +691,13 @@ local function resolveRolePlayer(key, info)
     local player = nil
     if typeof(key) == "Instance" and key:IsA("Player") then
         player = key
+    elseif type(key) == "number" then
+        player = Players:GetPlayerByUserId(key)
     elseif type(key) == "string" then
         player = Players:FindFirstChild(key)
+        if not player and tonumber(key) then
+            player = Players:GetPlayerByUserId(tonumber(key))
+        end
     end
     if not player and type(info) == "table" then
         local name = info.Name or info.PlayerName or info.Username or info.Player
@@ -755,23 +763,34 @@ local function setupRoleSources()
             RoleState.dataRemotes[#RoleState.dataRemotes + 1] = remote
         end
     end
-    for _, name in ipairs({ "PlayerDataChanged", "UpdatePlayerData", "RoundStart" }) do
+    for _, name in ipairs({ "PlayerDataChanged", "UpdatePlayerData", "RoundStart", "Fade" }) do
         local event = ReplicatedStorage:FindFirstChild(name, true)
         if event and event:IsA("RemoteEvent") then
-            local isRoundStart = (name == "RoundStart")
+            local replaceAll = (name == "RoundStart" or name == "Fade")
             track(event.OnClientEvent:Connect(function(first, second)
                 local payload = first
-                if isRoundStart and type(payload) ~= "table" then payload = second end
+                if replaceAll and type(payload) ~= "table" then payload = second end
                 pcall(function()
-                    if isRoundStart then
-                        RoleState.server = {}
-                        parsePlayerData(payload, true)
-                    else
-                        parsePlayerData(payload, false)
+                    if replaceAll and type(payload) == "table" then
+                        if parsePlayerData(payload, true) then return end
                     end
+                    parsePlayerData(payload, false)
                 end)
             end))
         end
+    end
+    local roleSelect = ReplicatedStorage:FindFirstChild("RoleSelect", true)
+    if roleSelect and roleSelect:IsA("RemoteEvent") then
+        track(roleSelect.OnClientEvent:Connect(function(role)
+            pcall(function()
+                local cleaned = cleanRole(role)
+                if cleaned then
+                    RoleState.server[LocalPlayer] = cleaned
+                    RoleState.lastData = os.clock()
+                    RoleState.hasServerData = true
+                end
+            end)
+        end))
     end
 end
 
@@ -1445,7 +1464,7 @@ local function buildUI()
     }
 
     new("TextLabel", {
-        Text = "v1.1",
+        Text = "v1.3",
         Font = Enum.Font.Gotham,
         TextSize = 9,
         TextColor3 = Theme.TextMuted,
@@ -1772,7 +1791,7 @@ local function buildUI()
     -- Knife page --------------------------------------------------------------
     local knifeApi = createPage("Knife", "SILENT AIM", "Throws lock to the best target in your FOV.", 82)
     knifeApi.addSection("Kill Aura")
-    knifeApi.addToggle(KnifeConfig, "KillAura", "Kill Aura", "Stabs every player, through walls, no range limit.")
+    knifeApi.addToggle(KnifeConfig, "KillAura", "Kill Aura", "Auto stab the nearest player when they are near you.")
     addAimSettings(knifeApi, KnifeConfig, "Enable Knife Silent Aim", "Throws lock to the best target in your FOV.")
     knifeApi.finish()
 
@@ -1792,10 +1811,10 @@ local function buildUI()
     espApi.finish()
 
     -- Gun visuals page --------------------------------------------------------
-    local gunVisualApi = createPage("Gun", "VISUALS", "Gun holder: Sheriff blue, Hero yellow.", 62)
-    gunVisualApi.addSection("Gun")
-    gunVisualApi.addToggle(VisualsConfig, "GunESP", "Gun ESP", "Box and GUN tag on the player who holds the gun.")
-    gunVisualApi.addToggle(VisualsConfig, "GunChams", "Gun Chams", "Glow the player who holds the gun.")
+    local gunVisualApi = createPage("Gun Holder", "VISUALS", "Player with the gun: Sheriff blue, Hero yellow.", 112)
+    gunVisualApi.addSection("Gun Holder")
+    gunVisualApi.addToggle(VisualsConfig, "GunESP", "Gun Holder ESP", "Box and GUN tag on the player who holds the gun (Sheriff or Hero with the dropped gun).")
+    gunVisualApi.addToggle(VisualsConfig, "GunChams", "Gun Holder Chams", "Glow the player who holds the gun (Sheriff or Hero with the dropped gun).")
     gunVisualApi.finish()
 
     local pages = { knifeApi.page, gunApi.page, espApi.page, gunVisualApi.page }
@@ -1987,13 +2006,6 @@ unload = function()
     ESP.folder = nil
     ESP.highlights = {}
     ESP.entries = {}
-    for _, entry in ipairs(serviceHooks) do
-        pcall(function()
-            entry.svc[entry.key] = entry.raw
-            entry.svc.__kriciPatched = nil
-        end)
-    end
-    serviceHooks = {}
     if hookedNamecall and origNamecall then
         pcall(function()
             local mt = getrawmetatable(game)
