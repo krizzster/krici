@@ -1,10 +1,11 @@
 --[[
-    Krici - standalone MM2 combat hub (Krici v1.0)
+    Krici - standalone MM2 combat hub (Krici v1.1)
     Theme : black with whitish accent
-    Tab   : Combat
-    Menus : Knife (Knife Silent Aim) | Gun (Coming Soon, disabled)
+    Tabs  : Combat (Knife, Gun) | Visuals (ESP, Gun)
     Values: same as ODH Aim "Revert" (Config 3 - Anti-Tryhard). All editable.
-    Hooks : __namecall (knife throw remotes) + WeaponService aim target.
+    Hooks : __namecall (knife throw + gun shoot remotes) + WeaponService aim target.
+    Roles : Knife tool = Murderer, Gun tool = Sheriff, gun moved to another
+            player = Hero, everyone else = Innocent.
 ]]
 
 -- Clean up a previous Krici run, if any.
@@ -19,11 +20,28 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 
-local GUN_ENABLED = false -- Gun menu is locked for now ("Coming Soon").
+local KnifeConfig = {
+    Enabled = true,
+    KillAura = false,
+    FOV = 200,
+    Aura = 2,
+    SimTimer = 65,
+    Interval = 500,
+    X = -1,
+    Y = -3,
+    Z = 0,
+    V = 106,
+    H = 92,
+    PredictPing = true,
+    PredictJump = true,
+    PredictLag = false,
+    PrioritizePing = true,
+}
 
-local Config = {
+local GunConfig = {
     Enabled = true,
     FOV = 200,
     Aura = 2,
@@ -38,6 +56,23 @@ local Config = {
     PredictJump = true,
     PredictLag = false,
     PrioritizePing = true,
+}
+
+local VisualsConfig = {
+    Names = false,
+    Distance = false,
+    Skeleton = false,
+    Box = false,
+    Chams = false,
+    GunESP = false,
+    GunChams = false,
+}
+
+local RoleColors = {
+    Sheriff = Color3.fromRGB(70, 150, 255),   -- blue
+    Murderer = Color3.fromRGB(240, 70, 70),   -- red
+    Innocent = Color3.fromRGB(90, 220, 120),  -- green
+    Hero = Color3.fromRGB(250, 220, 80),      -- yellow
 }
 
 local Running = true
@@ -72,7 +107,7 @@ local function isKnifeTool(tool)
     local name = string.lower(tool.Name)
     if string.find(name, "gun", 1, true) then return false end
     if string.find(name, "knife", 1, true) then return true end
-    if tool:FindFirstChild("Throw") or tool:FindFirstChild("Stab") or tool:FindFirstChild("KnifeClient") or tool:FindFirstChild("KnifeLocal") then
+    if tool:FindFirstChild("KnifeServer") or tool:FindFirstChild("Throw") or tool:FindFirstChild("Stab") or tool:FindFirstChild("KnifeClient") or tool:FindFirstChild("KnifeLocal") then
         return true
     end
     local events = tool:FindFirstChild("Events")
@@ -82,11 +117,41 @@ local function isKnifeTool(tool)
     return false
 end
 
+local function isGunTool(tool)
+    if not tool or not tool:IsA("Tool") then return false end
+    local name = string.lower(tool.Name)
+    if string.find(name, "knife", 1, true) then return false end
+    if string.find(name, "gun", 1, true) or string.find(name, "revolver", 1, true) then return true end
+    if tool:FindFirstChild("IsGun") or tool:FindFirstChild("Shoot") then return true end
+    return false
+end
+
 local function getKnife()
     local character = getCharacter()
     if not character then return nil end
     for _, child in ipairs(character:GetChildren()) do
         if isKnifeTool(child) then return child end
+    end
+    return nil
+end
+
+local function getGun()
+    local character = getCharacter()
+    if not character then return nil end
+    for _, child in ipairs(character:GetChildren()) do
+        if isGunTool(child) then return child end
+    end
+    return nil
+end
+
+local function getKnifeAnywhere()
+    local knife = getKnife()
+    if knife then return knife end
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        for _, child in ipairs(backpack:GetChildren()) do
+            if isKnifeTool(child) then return child end
+        end
     end
     return nil
 end
@@ -172,17 +237,22 @@ local function hasLineOfSight(originPos, targetCharacter, targetPart)
     return true
 end
 
+-- cfg: KnifeConfig or GunConfig | weapon: "knife" or "gun"
 -- Returns: aimCFrame, aimPosition, targetPlayer, targetPart (or nil)
-local function computeAim()
-    if not Config.Enabled then return nil end
-    if not getKnife() then return nil end
+local function computeAim(cfg, weapon)
+    if not cfg.Enabled then return nil end
+    if weapon == "gun" then
+        if not getGun() then return nil end
+    else
+        if not getKnife() then return nil end
+    end
     local character = getCharacter()
     local root = character and character:FindFirstChild("HumanoidRootPart")
     local camera = workspace.CurrentCamera
     if not root or not camera then return nil end
 
     local anchor = getCrosshair(camera)
-    local radius = Config.FOV + Config.Aura * 10
+    local radius = cfg.FOV + cfg.Aura * 10
     local bestPlayer, bestPart, bestScore = nil, nil, math.huge
     local cameraPos = camera.CFrame.Position
 
@@ -219,24 +289,24 @@ local function computeAim()
 
     -- Lead time in seconds.
     local lead = 0
-    if Config.PredictPing then
-        if Config.PrioritizePing then
+    if cfg.PredictPing then
+        if cfg.PrioritizePing then
             lead = pingOneWay
         else
             lead = 0.05
         end
     end
-    if Config.PredictLag then
+    if cfg.PredictLag then
         lead = lead + 0.05
     end
 
-    local horizontalScale = Config.H / 100
+    local horizontalScale = cfg.H / 100
     local horizontal = Vector3.new(velocity.X * horizontalScale, 0, velocity.Z * horizontalScale) * lead
     local vertical = Vector3.new(0, 0, 0)
-    if Config.PredictJump then
-        vertical = Vector3.new(0, velocity.Y * (Config.V / 100), 0) * lead
+    if cfg.PredictJump then
+        vertical = Vector3.new(0, velocity.Y * (cfg.V / 100), 0) * lead
     end
-    local worldOffset = root.CFrame:VectorToWorldSpace(Vector3.new(Config.X, Config.Y, Config.Z))
+    local worldOffset = root.CFrame:VectorToWorldSpace(Vector3.new(cfg.X, cfg.Y, cfg.Z))
     local predicted = partPos + horizontal + vertical + worldOffset
 
     return CFrame.new(predicted), predicted, bestPlayer, bestPart
@@ -245,8 +315,8 @@ end
 -- Velocity / ping sampler. Runs every Sim Timer milliseconds.
 task.spawn(function()
     while Running do
-        local knife = Config.Enabled and getKnife()
-        if knife then
+        local hasWeapon = (KnifeConfig.Enabled and getKnife()) or (GunConfig.Enabled and getGun())
+        if hasWeapon then
             local now = os.clock()
             local okPing, pingMs = pcall(function()
                 return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
@@ -259,7 +329,7 @@ task.spawn(function()
                 if player.Parent == nil then Samples[player] = nil end
             end
 
-            local window = math.max(0.05, Config.Interval / 1000)
+            local window = math.max(0.05, math.max(KnifeConfig.Interval, GunConfig.Interval) / 1000)
             for _, player in ipairs(Players:GetPlayers()) do
                 if isAimable(player) then
                     local part = getAimPart(player.Character)
@@ -285,7 +355,7 @@ task.spawn(function()
                 Samples[player] = nil
             end
         end
-        task.wait(math.max(0.01, Config.SimTimer / 1000))
+        task.wait(math.max(0.01, math.min(KnifeConfig.SimTimer, GunConfig.SimTimer) / 1000))
     end
 end)
 
@@ -323,22 +393,40 @@ local function isKnifeAimRemote(object)
     return ok and result == true
 end
 
-local function getThrowOrigin(root)
-    local knife = getKnife()
-    local handle = knife and knife:FindFirstChild("Handle")
+local function isGunAimRemote(object)
+    local ok, result = pcall(function()
+        if typeof(object) ~= "Instance" then return false end
+        if not (object:IsA("RemoteEvent") or object:IsA("RemoteFunction")) then return false end
+        local gun = getGun()
+        if not gun then return false end
+        local lname = string.lower(object.Name)
+        if string.find(lname, "reload", 1, true) then return false end
+        if not (string.find(lname, "shoot", 1, true) or string.find(lname, "fire", 1, true)) then
+            return false
+        end
+        if object:IsDescendantOf(gun) then return true end
+        local lpath = string.lower(object:GetFullName())
+        if string.find(lpath, "gun", 1, true) or string.find(lpath, "weapon", 1, true) then
+            return true
+        end
+        return false
+    end)
+    return ok and result == true
+end
+
+local function getWeaponOrigin(root)
+    local weapon = getKnife() or getGun()
+    local handle = weapon and weapon:FindFirstChild("Handle")
     if handle and handle:IsA("BasePart") then return handle.Position end
     if root then return root.Position end
     return Vector3.new(0, 0, 0)
 end
 
--- Rewrites throw arguments so the knife goes to the predicted target position.
-local function rewriteKnifeArgs(args, count)
-    local aimCFrame, aimPos = computeAim()
-    if not aimCFrame then return false end
-
+-- Rewrites remote arguments so the throw / shot goes to the predicted target.
+local function rewriteAimArgs(args, count, aimCFrame, aimPos)
     local character = getCharacter()
     local root = character and character:FindFirstChild("HumanoidRootPart")
-    local origin = getThrowOrigin(root)
+    local origin = getWeaponOrigin(root)
     local direction = aimPos - origin
     if direction.Magnitude < 0.01 then
         direction = Vector3.new(0, 0, -1)
@@ -375,6 +463,7 @@ local function rewriteKnifeArgs(args, count)
     end
     local firstType, secondType = typeof(args[1]), typeof(args[2])
     if firstType == "CFrame" and secondType == "CFrame" then
+        -- First CFrame is the origin (keep it), second is the target.
         args[2] = aimCFrame
         return true
     end
@@ -392,10 +481,20 @@ local function rewriteKnifeArgs(args, count)
 end
 
 local function handleRemoteFire(object, method, ...)
-    if not Config.Enabled then return false, nil end
-    if not isKnifeAimRemote(object) then return false, nil end
+    local cfg, weaponKind = nil, nil
+    if KnifeConfig.Enabled and isKnifeAimRemote(object) then
+        cfg, weaponKind = KnifeConfig, "knife"
+    elseif GunConfig.Enabled and isGunAimRemote(object) then
+        cfg, weaponKind = GunConfig, "gun"
+    else
+        return false, nil
+    end
+
+    local okAim, aimCFrame, aimPos = pcall(computeAim, cfg, weaponKind)
+    if not okAim or not aimCFrame then return false, nil end
+
     local args = table.pack(...)
-    if not rewriteKnifeArgs(args, args.n) then return false, nil end
+    if not rewriteAimArgs(args, args.n, aimCFrame, aimPos) then return false, nil end
     local direct = object[method]
     if type(direct) ~= "function" then return false, nil end
     return true, direct(object, table.unpack(args, 1, args.n))
@@ -403,7 +502,7 @@ end
 
 local function namecallHook(self, ...)
     local method = getnamecallmethod()
-    if (method == "FireServer" or method == "InvokeServer") and Config.Enabled then
+    if method == "FireServer" or method == "InvokeServer" then
         local ok, handled, result = pcall(handleRemoteFire, self, method, ...)
         if ok and handled then
             return result
@@ -441,8 +540,8 @@ local function installWeaponServiceHook()
             if type(raw) == "function" then
                 serviceHooks[#serviceHooks + 1] = { svc = svc, key = key, raw = raw }
                 svc[key] = function(...)
-                    if Config.Enabled and getKnife() then
-                        local okAim, aimCFrame, aimPos = pcall(computeAim)
+                    if KnifeConfig.Enabled and getKnife() then
+                        local okAim, aimCFrame, aimPos = pcall(computeAim, KnifeConfig, "knife")
                         if okAim and aimCFrame then
                             if key == "GetTargetPosition" then return aimPos end
                             return aimCFrame
@@ -471,8 +570,111 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- UI (black + whitish accent)
+-- KILL AURA (knife only, no range limit)
 -- ============================================================================
+
+task.spawn(function()
+    while Running do
+        local step = 0.05
+        if KnifeConfig.KillAura then
+            local okAura = pcall(function()
+                local character = getCharacter()
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                local knife = getKnifeAnywhere()
+                if not knife or not character or not humanoid or humanoid.Health <= 0 then return end
+                if knife.Parent ~= character then
+                    pcall(function() humanoid:EquipTool(knife) end)
+                end
+                local events = knife:FindFirstChild("Events")
+                local touch = (events and events:FindFirstChild("HandleTouched")) or knife:FindFirstChild("HandleTouched")
+                local stab = (events and events:FindFirstChild("KnifeStabbed")) or knife:FindFirstChild("KnifeStabbed")
+                if not touch and not stab then return end
+                for _, player in ipairs(Players:GetPlayers()) do
+                    if isAimable(player) then
+                        local targetPart = player.Character:FindFirstChild("HumanoidRootPart") or getAimPart(player.Character)
+                        if targetPart and touch then
+                            pcall(function() touch:FireServer(targetPart) end)
+                        end
+                        if stab then
+                            pcall(function() stab:FireServer() end)
+                        end
+                    end
+                end
+                step = 0.2
+            end)
+        end
+        task.wait(step)
+    end
+end)
+
+-- ============================================================================
+-- ROLE TRACKER + ESP ENGINE
+-- ============================================================================
+
+local RoleState = {
+    murderer = nil,
+    gunHolder = nil,
+    sheriff = nil,
+    emptySince = nil,
+}
+
+local function findRoleTool(player, kind)
+    local function check(tool)
+        if not tool:IsA("Tool") then return false end
+        if kind == "knife" then
+            return isKnifeTool(tool) or tool:FindFirstChild("KnifeServer") ~= nil
+        end
+        return isGunTool(tool)
+    end
+    local containers = { player:FindFirstChild("Backpack"), player.Character }
+    for _, container in ipairs(containers) do
+        if container then
+            for _, child in ipairs(container:GetChildren()) do
+                if check(child) then return child end
+            end
+        end
+    end
+    return nil
+end
+
+-- Reads every player's tools. First gun holder of the round = Sheriff.
+-- If the gun moves to another player, that player = Hero.
+local function updateRoles()
+    local knifeHolder, gunHolder = nil, nil
+    for _, player in ipairs(Players:GetPlayers()) do
+        if findRoleTool(player, "knife") then knifeHolder = player end
+        if findRoleTool(player, "gun") then gunHolder = player end
+    end
+
+    if not knifeHolder and not gunHolder then
+        -- No round weapons at all: round ended (or lobby). Reset after 1.5 s.
+        if not RoleState.emptySince then RoleState.emptySince = os.clock() end
+        if os.clock() - RoleState.emptySince > 1.5 then
+            RoleState.sheriff = nil
+            RoleState.murderer = nil
+            RoleState.gunHolder = nil
+        end
+        return
+    end
+
+    RoleState.emptySince = nil
+    RoleState.murderer = knifeHolder
+    RoleState.gunHolder = gunHolder
+    if gunHolder and RoleState.sheriff == nil then
+        RoleState.sheriff = gunHolder
+    end
+end
+
+local function roleOf(player)
+    if player == RoleState.murderer then return "Murderer" end
+    if player == RoleState.gunHolder then
+        if player == RoleState.sheriff then return "Sheriff" end
+        return "Hero"
+    end
+    return "Innocent"
+end
+
+-- UI helpers ----------------------------------------------------------------
 
 local Theme = {
     Bg = Color3.fromRGB(10, 10, 12),
@@ -523,21 +725,18 @@ local function stroke(inst, color, transparency, thickness)
     return s
 end
 
-local function divider(parent, pos, size, parentOrNil)
+local function divider(parent, pos, size)
     local line = new("Frame", {
         Position = pos,
         Size = size,
         BackgroundColor3 = Theme.Line,
         BackgroundTransparency = 0.93,
         BorderSizePixel = 0,
-    }, parentOrNil or parent)
+    }, parent)
     return line
 end
 
-local WIN_W, WIN_H = 660, 440
-local HEADER_H = 44
-
-local function buildUI()
+local function resolveGuiParent()
     local guiParent = nil
     local okHui, hui = pcall(function()
         if type(gethui) == "function" then return gethui() end
@@ -554,14 +753,304 @@ local function buildUI()
             guiParent = LocalPlayer:WaitForChild("PlayerGui")
         end
     end
+    return guiParent
+end
 
+local ESP = { gui = nil, folder = nil, entries = {}, highlights = {}, lastRoleUpdate = 0 }
+
+local SKELETON_R15 = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+}
+
+local SKELETON_R6 = {
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+
+local function ensureVisualGui()
+    if ESP.gui and ESP.gui.Parent then return true end
+    local ok = pcall(function()
+        local screen = new("ScreenGui", {
+            Name = "KriciVisuals",
+            ResetOnSpawn = false,
+            IgnoreGuiInset = true,
+            ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+            DisplayOrder = 998,
+        }, resolveGuiParent())
+        local folder = new("Frame", {
+            Name = "ESP",
+            Size = UDim2.new(1, 0, 1, 0),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+        }, screen)
+        ESP.gui = screen
+        ESP.folder = folder
+    end)
+    return ok
+end
+
+local function makeEspLabel(parent)
+    return new("TextLabel", {
+        Text = "",
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        TextColor3 = Color3.new(1, 1, 1),
+        TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
+        TextStrokeTransparency = 0.35,
+        BackgroundTransparency = 1,
+        Size = UDim2.fromOffset(180, 14),
+        AnchorPoint = Vector2.new(0.5, 1),
+        Visible = false,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    }, parent)
+end
+
+local function getEntry(player)
+    local entry = ESP.entries[player]
+    if entry then return entry end
+    entry = {}
+    entry.box = new("Frame", {
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, ESP.folder)
+    entry.boxStroke = stroke(entry.box, Color3.new(1, 1, 1), 0, 1.5)
+
+    entry.name = makeEspLabel(ESP.folder)
+
+    entry.dist = makeEspLabel(ESP.folder)
+    entry.dist.AnchorPoint = Vector2.new(0.5, 0)
+
+    entry.gunBox = new("Frame", {
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, ESP.folder)
+    entry.gunBoxStroke = stroke(entry.gunBox, Color3.new(1, 1, 1), 0, 1.5)
+    entry.gunTag = makeEspLabel(ESP.folder)
+
+    entry.lines = {}
+    for i = 1, 13 do
+        entry.lines[i] = new("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundColor3 = Color3.new(1, 1, 1),
+            BorderSizePixel = 0,
+            Size = UDim2.fromOffset(0, 2),
+            Visible = false,
+        }, ESP.folder)
+    end
+    ESP.entries[player] = entry
+    return entry
+end
+
+local function hideEntry(entry)
+    entry.box.Visible = false
+    entry.name.Visible = false
+    entry.dist.Visible = false
+    entry.gunBox.Visible = false
+    entry.gunTag.Visible = false
+    for _, line in ipairs(entry.lines) do line.Visible = false end
+end
+
+local function clearHighlight(player)
+    local hl = ESP.highlights[player]
+    if hl then
+        pcall(function() hl:Destroy() end)
+        ESP.highlights[player] = nil
+    end
+end
+
+local function applyHighlight(player, character, color)
+    local hl = ESP.highlights[player]
+    if hl and hl.Parent ~= character then
+        pcall(function() hl:Destroy() end)
+        hl = nil
+    end
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.Name = "KriciChams"
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.FillTransparency = 0.45
+        hl.OutlineTransparency = 0.1
+        hl.Parent = character
+        ESP.highlights[player] = hl
+    end
+    hl.FillColor = color
+    hl.OutlineColor = color
+end
+
+local function updateVisuals()
+    local now = os.clock()
+    if now - ESP.lastRoleUpdate >= 0.2 then
+        ESP.lastRoleUpdate = now
+        updateRoles()
+    end
+
+    local v = VisualsConfig
+    local anyOn = v.Names or v.Distance or v.Skeleton or v.Box or v.Chams or v.GunESP or v.GunChams
+    local camera = workspace.CurrentCamera
+    local character = LocalPlayer.Character
+    local myRoot = character and character:FindFirstChild("HumanoidRootPart")
+
+    if not anyOn or not camera or not myRoot then
+        for _, entry in pairs(ESP.entries) do hideEntry(entry) end
+        for player in pairs(ESP.highlights) do clearHighlight(player) end
+        return
+    end
+
+    if not ensureVisualGui() then return end
+
+    for _, entry in pairs(ESP.entries) do hideEntry(entry) end
+
+    local activeHighlights = {}
+    local myPos = myRoot.Position
+    local viewport = camera.ViewportSize
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local pchar = player.Character
+            local humanoid = pchar and pchar:FindFirstChildOfClass("Humanoid")
+            local proot = pchar and (pchar:FindFirstChild("HumanoidRootPart") or pchar:FindFirstChild("UpperTorso") or pchar:FindFirstChild("Torso"))
+            if pchar and humanoid and humanoid.Health > 0 and proot then
+                local role = roleOf(player)
+                local color = RoleColors[role] or RoleColors.Innocent
+                local isGunHolder = (RoleState.gunHolder == player)
+
+                if v.Chams or (v.GunChams and isGunHolder) then
+                    applyHighlight(player, pchar, color)
+                    activeHighlights[player] = true
+                end
+
+                local needEntry = v.Names or v.Distance or v.Skeleton or v.Box or (v.GunESP and isGunHolder)
+                if needEntry then
+                    local okBox, cf, size = pcall(function() return pchar:GetBoundingBox() end)
+                    if okBox and cf and size then
+                        local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+                        local visibleBox = false
+                        local halfX, halfY, halfZ = size.X / 2, size.Y / 2, size.Z / 2
+                        for xi = -1, 1, 2 do
+                            for yi = -1, 1, 2 do
+                                for zi = -1, 1, 2 do
+                                    local cornerPos = cf * Vector3.new(xi * halfX, yi * halfY, zi * halfZ)
+                                    local sp = camera:WorldToViewportPoint(cornerPos)
+                                    if sp.Z > 0 then
+                                        visibleBox = true
+                                        if sp.X < minX then minX = sp.X end
+                                        if sp.X > maxX then maxX = sp.X end
+                                        if sp.Y < minY then minY = sp.Y end
+                                        if sp.Y > maxY then maxY = sp.Y end
+                                    end
+                                end
+                            end
+                        end
+
+                        local inView = visibleBox and maxX > 0 and maxY > 0 and minX < viewport.X and minY < viewport.Y
+                        if inView then
+                            local entry = getEntry(player)
+                            local centerX = (minX + maxX) / 2
+                            local boxW = math.max(1, maxX - minX)
+                            local boxH = math.max(1, maxY - minY)
+
+                            if v.Box then
+                                entry.box.Position = UDim2.fromOffset(minX, minY)
+                                entry.box.Size = UDim2.fromOffset(boxW, boxH)
+                                entry.boxStroke.Color = color
+                                entry.box.Visible = true
+                            end
+
+                            if v.Names then
+                                entry.name.Text = player.Name
+                                entry.name.TextColor3 = color
+                                entry.name.Position = UDim2.fromOffset(centerX, minY - 2)
+                                entry.name.Visible = true
+                            end
+
+                            if v.Distance then
+                                local dist = math.floor((proot.Position - myPos).Magnitude + 0.5)
+                                entry.dist.Text = tostring(dist) .. " studs"
+                                entry.dist.TextColor3 = color
+                                entry.dist.Position = UDim2.fromOffset(centerX, maxY + 2)
+                                entry.dist.Visible = true
+                            end
+
+                            if v.Skeleton then
+                                local pairsList = pchar:FindFirstChild("UpperTorso") and SKELETON_R15 or SKELETON_R6
+                                local lineIndex = 0
+                                for _, pairNames in ipairs(pairsList) do
+                                    local partA = pchar:FindFirstChild(pairNames[1])
+                                    local partB = pchar:FindFirstChild(pairNames[2])
+                                    if partA and partB and partA:IsA("BasePart") and partB:IsA("BasePart") then
+                                        local a = camera:WorldToViewportPoint(partA.Position)
+                                        local b = camera:WorldToViewportPoint(partB.Position)
+                                        if a.Z > 0 and b.Z > 0 then
+                                            lineIndex = lineIndex + 1
+                                            local line = entry.lines[lineIndex]
+                                            if line then
+                                                local dx, dy = b.X - a.X, b.Y - a.Y
+                                                local length = math.sqrt(dx * dx + dy * dy)
+                                                line.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+                                                line.Size = UDim2.fromOffset(length, 2)
+                                                line.Rotation = math.deg(math.atan2(dy, dx))
+                                                line.BackgroundColor3 = color
+                                                line.Visible = true
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+
+                            if v.GunESP and isGunHolder then
+                                entry.gunBox.Position = UDim2.fromOffset(minX - 3, minY - 3)
+                                entry.gunBox.Size = UDim2.fromOffset(boxW + 6, boxH + 6)
+                                entry.gunBoxStroke.Color = color
+                                entry.gunBox.Visible = true
+                                entry.gunTag.Text = "GUN - " .. player.Name
+                                entry.gunTag.TextColor3 = color
+                                entry.gunTag.Position = UDim2.fromOffset(centerX, minY - 20)
+                                entry.gunTag.Visible = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for player in pairs(ESP.highlights) do
+        if not activeHighlights[player] then clearHighlight(player) end
+    end
+end
+
+-- ============================================================================
+-- UI (black + whitish accent)
+-- ============================================================================
+
+local WIN_W, WIN_H = 660, 440
+local HEADER_H = 44
+
+local function buildUI()
     local screen = new("ScreenGui", {
         Name = "Krici",
         ResetOnSpawn = false,
         IgnoreGuiInset = true,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
         DisplayOrder = 999,
-    }, guiParent)
+    }, resolveGuiParent())
     Screen = screen
 
     local window = new("Frame", {
@@ -670,11 +1159,11 @@ local function buildUI()
     -- Left icon rail
     local rail = new("Frame", {
         Name = "Rail",
-        Size = UDim2.fromOffset(52, 0),
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.new(0, 52, 1, 0),
         BackgroundColor3 = Theme.Rail,
         BorderSizePixel = 0,
     }, body)
-    rail.Size = UDim2.new(0, 52, 1, 0)
     divider(rail, UDim2.new(1, -1, 0, 0), UDim2.new(0, 1, 1, 0))
 
     local logoTile = new("Frame", {
@@ -693,33 +1182,60 @@ local function buildUI()
         Size = UDim2.new(1, 0, 1, 0),
     }, logoTile)
 
-    local navTile = new("Frame", {
-        Size = UDim2.fromOffset(34, 34),
-        Position = UDim2.fromOffset(9, 64),
-        BackgroundColor3 = Theme.CardHover,
-        BorderSizePixel = 0,
-    }, rail)
-    corner(navTile, 8)
-    local ring = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0.5, 0, 0.5, 0),
-        Size = UDim2.fromOffset(15, 15),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-    }, navTile)
-    circle(ring)
-    stroke(ring, Theme.Text, 0.1, 1.5)
-    local pin = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0.5, 0, 0.5, 0),
-        Size = UDim2.fromOffset(4, 4),
-        BackgroundColor3 = Theme.Text,
-        BorderSizePixel = 0,
-    }, navTile)
-    circle(pin)
+    local function makeNavTile(y, square)
+        local tile = new("Frame", {
+            Size = UDim2.fromOffset(34, 34),
+            Position = UDim2.fromOffset(9, y),
+            BackgroundColor3 = Theme.CardHover,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+        }, rail)
+        corner(tile, 8)
+        local icon
+        if square then
+            icon = new("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Position = UDim2.new(0.5, 0, 0.5, 0),
+                Size = UDim2.fromOffset(13, 13),
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+            }, tile)
+            corner(icon, 3)
+        else
+            icon = new("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Position = UDim2.new(0.5, 0, 0.5, 0),
+                Size = UDim2.fromOffset(15, 15),
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+            }, tile)
+            circle(icon)
+        end
+        local iconStroke = stroke(icon, Theme.TextDim, 0.35, 1.5)
+        local pin = new("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0.5, 0, 0.5, 0),
+            Size = UDim2.fromOffset(4, 4),
+            BackgroundColor3 = Theme.TextMuted,
+            BorderSizePixel = 0,
+        }, tile)
+        circle(pin)
+        local button = new("TextButton", {
+            Text = "",
+            AutoButtonColor = false,
+            Size = UDim2.new(1, 0, 1, 0),
+            BackgroundTransparency = 1,
+        }, tile)
+        return { tile = tile, iconStroke = iconStroke, pin = pin, button = button }
+    end
+
+    local navs = {
+        makeNavTile(64, false),
+        makeNavTile(104, true),
+    }
 
     new("TextLabel", {
-        Text = "v1.0",
+        Text = "v1.1",
         Font = Enum.Font.Gotham,
         TextSize = 9,
         TextColor3 = Theme.TextMuted,
@@ -733,14 +1249,13 @@ local function buildUI()
     local side = new("Frame", {
         Name = "Side",
         Position = UDim2.fromOffset(52, 0),
-        Size = UDim2.fromOffset(128, 0),
+        Size = UDim2.new(0, 128, 1, 0),
         BackgroundColor3 = Theme.Side,
         BorderSizePixel = 0,
     }, body)
-    side.Size = UDim2.new(0, 128, 1, 0)
     divider(side, UDim2.new(1, -1, 0, 0), UDim2.new(0, 1, 1, 0))
 
-    new("TextLabel", {
+    local sideHeading = new("TextLabel", {
         Text = "Combat",
         Font = Enum.Font.GothamBold,
         TextSize = 13,
@@ -750,7 +1265,7 @@ local function buildUI()
         Size = UDim2.fromOffset(96, 18),
         TextXAlignment = Enum.TextXAlignment.Left,
     }, side)
-    new("TextLabel", {
+    local sideCaption = new("TextLabel", {
         Text = "Krici hub",
         Font = Enum.Font.Gotham,
         TextSize = 10,
@@ -770,322 +1285,313 @@ local function buildUI()
         BackgroundTransparency = 1,
     }, body)
 
-    -- Knife page
-    local knifePage = new("Frame", {
-        Name = "KnifePage",
-        Size = UDim2.new(1, 0, 1, 0),
-        BackgroundTransparency = 1,
-    }, content)
-
-    new("TextLabel", {
-        Text = "Knife",
-        Font = Enum.Font.GothamBold,
-        TextSize = 16,
-        TextColor3 = Theme.Text,
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(18, 13),
-        Size = UDim2.fromOffset(90, 22),
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, knifePage)
-
-    local tag = new("TextLabel", {
-        Text = "SILENT AIM",
-        Font = Enum.Font.GothamBold,
-        TextSize = 8,
-        TextColor3 = Theme.TextDim,
-        BackgroundColor3 = Theme.Card,
-        BorderSizePixel = 0,
-        Position = UDim2.fromOffset(82, 17),
-        Size = UDim2.fromOffset(70, 15),
-    }, knifePage)
-    corner(tag, 4)
-
-    new("TextLabel", {
-        Text = "Throws lock to the best target in your FOV.",
-        Font = Enum.Font.Gotham,
-        TextSize = 11,
-        TextColor3 = Theme.TextDim,
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(18, 37),
-        Size = UDim2.new(1, -36, 0, 15),
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, knifePage)
-    divider(knifePage, UDim2.fromOffset(18, 60), UDim2.new(1, -36, 0, 1))
-
-    local scroll = new("ScrollingFrame", {
-        Name = "Settings",
-        Position = UDim2.fromOffset(10, 64),
-        Size = UDim2.new(1, -20, 1, -72),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        CanvasSize = UDim2.new(0, 0, 0, 0),
-        ScrollBarThickness = 4,
-        ScrollBarImageColor3 = Color3.fromRGB(70, 70, 80),
-        ScrollBarImageTransparency = 0.25,
-        ScrollingDirection = Enum.ScrollingDirection.Y,
-    }, knifePage)
-
-    local cursorY = 4
-
-    local function addSection(text)
-        new("TextLabel", {
-            Text = string.upper(text),
-            Font = Enum.Font.GothamBold,
-            TextSize = 9,
-            TextColor3 = Theme.TextMuted,
+    -- Page factory ------------------------------------------------------------
+    local function createPage(titleText, tagText, subtitleText, tagX)
+        local page = new("Frame", {
+            Name = titleText .. "Page",
+            Size = UDim2.new(1, 0, 1, 0),
             BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(14, cursorY + 2),
-            Size = UDim2.fromOffset(300, 12),
-            TextXAlignment = Enum.TextXAlignment.Left,
-        }, scroll)
-        cursorY = cursorY + 22
-    end
+            Visible = false,
+        }, content)
 
-    local function addCard(titleText, descText)
-        local cardFrame = new("Frame", {
-            Position = UDim2.fromOffset(8, cursorY),
-            Size = UDim2.fromOffset(444, 54),
-            BackgroundColor3 = Theme.Card,
-            BorderSizePixel = 0,
-        }, scroll)
-        corner(cardFrame, 7)
-        stroke(cardFrame, Theme.Line, 0.94, 1)
         new("TextLabel", {
             Text = titleText,
-            Font = Enum.Font.GothamMedium,
-            TextSize = 13,
+            Font = Enum.Font.GothamBold,
+            TextSize = 16,
             TextColor3 = Theme.Text,
             BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(14, 9),
-            Size = UDim2.new(1, -190, 0, 17),
+            Position = UDim2.fromOffset(18, 13),
+            Size = UDim2.new(1, -36, 0, 22),
             TextXAlignment = Enum.TextXAlignment.Left,
-            TextTruncate = Enum.TextTruncate.AtEnd,
-        }, cardFrame)
+        }, page)
+
+        local tag = new("TextLabel", {
+            Text = tagText,
+            Font = Enum.Font.GothamBold,
+            TextSize = 8,
+            TextColor3 = Theme.TextDim,
+            BackgroundColor3 = Theme.Card,
+            BorderSizePixel = 0,
+            Position = UDim2.fromOffset(tagX, 17),
+            Size = UDim2.fromOffset(74, 15),
+        }, page)
+        corner(tag, 4)
+
         new("TextLabel", {
-            Text = descText,
+            Text = subtitleText,
             Font = Enum.Font.Gotham,
             TextSize = 11,
             TextColor3 = Theme.TextDim,
             BackgroundTransparency = 1,
-            Position = UDim2.fromOffset(14, 28),
-            Size = UDim2.new(1, -190, 0, 15),
+            Position = UDim2.fromOffset(18, 37),
+            Size = UDim2.new(1, -36, 0, 15),
             TextXAlignment = Enum.TextXAlignment.Left,
             TextTruncate = Enum.TextTruncate.AtEnd,
-        }, cardFrame)
-        cursorY = cursorY + 60
-        return cardFrame
-    end
+        }, page)
+        divider(page, UDim2.fromOffset(18, 60), UDim2.new(1, -36, 0, 1))
 
-    local function addToggle(key, titleText, descText)
-        local cardFrame = addCard(titleText, descText)
-        local state = Config[key] and true or false
-        local pill = new("TextButton", {
-            Text = "",
-            AutoButtonColor = false,
-            AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -14, 0.5, 0),
-            Size = UDim2.fromOffset(36, 19),
-            BackgroundColor3 = state and Theme.Accent or Theme.Off,
+        local scroll = new("ScrollingFrame", {
+            Name = "Settings",
+            Position = UDim2.fromOffset(10, 64),
+            Size = UDim2.new(1, -20, 1, -72),
+            BackgroundTransparency = 1,
             BorderSizePixel = 0,
-        }, cardFrame)
-        corner(pill, 10)
-        local knob = new("Frame", {
-            Size = UDim2.fromOffset(13, 13),
-            BackgroundColor3 = state and Theme.Dark or Color3.fromRGB(150, 150, 160),
-            BorderSizePixel = 0,
-            AnchorPoint = Vector2.new(0, 0.5),
-            Position = state and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
-        }, pill)
-        corner(knob, 7)
+            CanvasSize = UDim2.new(0, 0, 0, 0),
+            ScrollBarThickness = 4,
+            ScrollBarImageColor3 = Color3.fromRGB(70, 70, 80),
+            ScrollBarImageTransparency = 0.25,
+            ScrollingDirection = Enum.ScrollingDirection.Y,
+        }, page)
 
-        pill.Activated:Connect(function()
-            state = not state
-            Config[key] = state
-            TweenService:Create(pill, TweenInfo.new(0.12), {
+        local cursorY = 4
+        local api = { page = page, scroll = scroll }
+
+        function api.addSection(text)
+            new("TextLabel", {
+                Text = string.upper(text),
+                Font = Enum.Font.GothamBold,
+                TextSize = 9,
+                TextColor3 = Theme.TextMuted,
+                BackgroundTransparency = 1,
+                Position = UDim2.fromOffset(14, cursorY + 2),
+                Size = UDim2.fromOffset(300, 12),
+                TextXAlignment = Enum.TextXAlignment.Left,
+            }, scroll)
+            cursorY = cursorY + 22
+        end
+
+        function api.addCard(cardTitle, descText)
+            local cardFrame = new("Frame", {
+                Position = UDim2.fromOffset(8, cursorY),
+                Size = UDim2.fromOffset(444, 54),
+                BackgroundColor3 = Theme.Card,
+                BorderSizePixel = 0,
+            }, scroll)
+            corner(cardFrame, 7)
+            stroke(cardFrame, Theme.Line, 0.94, 1)
+            new("TextLabel", {
+                Text = cardTitle,
+                Font = Enum.Font.GothamMedium,
+                TextSize = 13,
+                TextColor3 = Theme.Text,
+                BackgroundTransparency = 1,
+                Position = UDim2.fromOffset(14, 9),
+                Size = UDim2.new(1, -100, 0, 17),
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+            }, cardFrame)
+            new("TextLabel", {
+                Text = descText,
+                Font = Enum.Font.Gotham,
+                TextSize = 11,
+                TextColor3 = Theme.TextDim,
+                BackgroundTransparency = 1,
+                Position = UDim2.fromOffset(14, 28),
+                Size = UDim2.new(1, -100, 0, 15),
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+            }, cardFrame)
+            cursorY = cursorY + 60
+            return cardFrame
+        end
+
+        function api.addToggle(cfg, key, cardTitle, descText)
+            local cardFrame = api.addCard(cardTitle, descText)
+            local state = cfg[key] and true or false
+            local pill = new("TextButton", {
+                Text = "",
+                AutoButtonColor = false,
+                AnchorPoint = Vector2.new(1, 0.5),
+                Position = UDim2.new(1, -14, 0.5, 0),
+                Size = UDim2.fromOffset(36, 19),
                 BackgroundColor3 = state and Theme.Accent or Theme.Off,
-            }):Play()
-            TweenService:Create(knob, TweenInfo.new(0.12), {
+                BorderSizePixel = 0,
+            }, cardFrame)
+            corner(pill, 10)
+            local knob = new("Frame", {
+                Size = UDim2.fromOffset(13, 13),
                 BackgroundColor3 = state and Theme.Dark or Color3.fromRGB(150, 150, 160),
+                BorderSizePixel = 0,
+                AnchorPoint = Vector2.new(0, 0.5),
                 Position = state and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
-            }):Play()
-        end)
-    end
+            }, pill)
+            corner(knob, 7)
 
-    local function formatValue(value, step)
-        if step >= 1 then
-            return tostring(math.floor(value + 0.5))
+            pill.Activated:Connect(function()
+                state = not state
+                cfg[key] = state
+                TweenService:Create(pill, TweenInfo.new(0.12), {
+                    BackgroundColor3 = state and Theme.Accent or Theme.Off,
+                }):Play()
+                TweenService:Create(knob, TweenInfo.new(0.12), {
+                    BackgroundColor3 = state and Theme.Dark or Color3.fromRGB(150, 150, 160),
+                    Position = state and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
+                }):Play()
+            end)
         end
-        return string.format("%.1f", value)
-    end
 
-    local function addSlider(key, titleText, descText, minValue, maxValue, step)
-        local cardFrame = addCard(titleText, descText)
-        local value = Config[key]
-
-        local valueLabel = new("TextLabel", {
-            Text = formatValue(value, step),
-            Font = Enum.Font.GothamMedium,
-            TextSize = 11,
-            TextColor3 = Color3.fromRGB(222, 222, 228),
-            BackgroundTransparency = 1,
-            AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -14, 0.5, 0),
-            Size = UDim2.fromOffset(38, 16),
-            TextXAlignment = Enum.TextXAlignment.Right,
-        }, cardFrame)
-
-        local hit = new("Frame", {
-            BackgroundTransparency = 1,
-            BorderSizePixel = 0,
-            Active = true,
-            AnchorPoint = Vector2.new(1, 0.5),
-            Position = UDim2.new(1, -58, 0.5, 0),
-            Size = UDim2.fromOffset(112, 18),
-        }, cardFrame)
-
-        local trackFrame = new("Frame", {
-            BackgroundColor3 = Color3.fromRGB(40, 40, 46),
-            BorderSizePixel = 0,
-            Position = UDim2.new(0, 0, 0.5, -1.5),
-            Size = UDim2.new(1, 0, 0, 3),
-        }, hit)
-        corner(trackFrame, 2)
-
-        local fill = new("Frame", {
-            BackgroundColor3 = Theme.Accent,
-            BorderSizePixel = 0,
-            Size = UDim2.new(0, 0, 1, 0),
-        }, trackFrame)
-        corner(fill, 2)
-
-        local knob = new("Frame", {
-            BackgroundColor3 = Theme.Text,
-            BorderSizePixel = 0,
-            AnchorPoint = Vector2.new(0.5, 0.5),
-            Size = UDim2.fromOffset(11, 11),
-            Position = UDim2.new(0, 0, 0.5, 0),
-        }, hit)
-        circle(knob)
-        stroke(knob, Color3.fromRGB(10, 10, 12), 0.35, 1)
-
-        local function applyVisual()
-            local frac = 0
-            if maxValue > minValue then
-                frac = clamp((value - minValue) / (maxValue - minValue), 0, 1)
+        local function formatValue(value, step)
+            if step >= 1 then
+                return tostring(math.floor(value + 0.5))
             end
-            fill.Size = UDim2.new(frac, 0, 1, 0)
-            knob.Position = UDim2.new(frac, 0, 0.5, 0)
-            valueLabel.Text = formatValue(value, step)
+            return string.format("%.1f", value)
         end
 
-        local dragging = false
-        local function setFromX(x)
-            local rel = clamp((x - hit.AbsolutePosition.X) / math.max(hit.AbsoluteSize.X, 1), 0, 1)
-            local raw = minValue + (maxValue - minValue) * rel
-            local stepped = minValue + math.floor((raw - minValue) / step + 0.5) * step
-            stepped = clamp(stepped, minValue, maxValue)
-            stepped = math.floor(stepped * 100 + 0.5) / 100
-            value = stepped
-            Config[key] = value
+        function api.addSlider(cfg, key, cardTitle, descText, minValue, maxValue, step)
+            local cardFrame = api.addCard(cardTitle, descText)
+            local value = cfg[key]
+
+            local valueLabel = new("TextLabel", {
+                Text = formatValue(value, step),
+                Font = Enum.Font.GothamMedium,
+                TextSize = 11,
+                TextColor3 = Color3.fromRGB(222, 222, 228),
+                BackgroundTransparency = 1,
+                AnchorPoint = Vector2.new(1, 0.5),
+                Position = UDim2.new(1, -14, 0.5, 0),
+                Size = UDim2.fromOffset(38, 16),
+                TextXAlignment = Enum.TextXAlignment.Right,
+            }, cardFrame)
+
+            local hit = new("Frame", {
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+                Active = true,
+                AnchorPoint = Vector2.new(1, 0.5),
+                Position = UDim2.new(1, -58, 0.5, 0),
+                Size = UDim2.fromOffset(112, 18),
+            }, cardFrame)
+
+            local trackFrame = new("Frame", {
+                BackgroundColor3 = Color3.fromRGB(40, 40, 46),
+                BorderSizePixel = 0,
+                Position = UDim2.new(0, 0, 0.5, -1.5),
+                Size = UDim2.new(1, 0, 0, 3),
+            }, hit)
+            corner(trackFrame, 2)
+
+            local fill = new("Frame", {
+                BackgroundColor3 = Theme.Accent,
+                BorderSizePixel = 0,
+                Size = UDim2.new(0, 0, 1, 0),
+            }, trackFrame)
+            corner(fill, 2)
+
+            local knob = new("Frame", {
+                BackgroundColor3 = Theme.Text,
+                BorderSizePixel = 0,
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Size = UDim2.fromOffset(11, 11),
+                Position = UDim2.new(0, 0, 0.5, 0),
+            }, hit)
+            circle(knob)
+            stroke(knob, Color3.fromRGB(10, 10, 12), 0.35, 1)
+
+            local function applyVisual()
+                local frac = 0
+                if maxValue > minValue then
+                    frac = clamp((value - minValue) / (maxValue - minValue), 0, 1)
+                end
+                fill.Size = UDim2.new(frac, 0, 1, 0)
+                knob.Position = UDim2.new(frac, 0, 0.5, 0)
+                valueLabel.Text = formatValue(value, step)
+            end
+
+            local dragging = false
+            local function setFromX(x)
+                local rel = clamp((x - hit.AbsolutePosition.X) / math.max(hit.AbsoluteSize.X, 1), 0, 1)
+                local raw = minValue + (maxValue - minValue) * rel
+                local stepped = minValue + math.floor((raw - minValue) / step + 0.5) * step
+                stepped = clamp(stepped, minValue, maxValue)
+                stepped = math.floor(stepped * 100 + 0.5) / 100
+                value = stepped
+                cfg[key] = value
+                applyVisual()
+            end
+
+            hit.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = true
+                    setFromX(input.Position.X)
+                end
+            end)
+            track(UserInputService.InputChanged:Connect(function(input)
+                if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                    setFromX(input.Position.X)
+                end
+            end))
+            track(UserInputService.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = false
+                end
+            end))
+
             applyVisual()
         end
 
-        hit.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                setFromX(input.Position.X)
-            end
-        end)
-        track(UserInputService.InputChanged:Connect(function(input)
-            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-                setFromX(input.Position.X)
-            end
-        end))
-        track(UserInputService.InputEnded:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
-            end
-        end))
+        function api.finish()
+            scroll.CanvasSize = UDim2.new(0, 0, 0, cursorY + 8)
+        end
 
-        applyVisual()
+        return api
     end
 
-    addSection("Aim")
-    addToggle("Enabled", "Enable Knife Silent Aim", "Throws lock to the best target in your FOV.")
-    addSlider("FOV", "FOV Radius (px)", "Pick radius around your cursor.", 25, 800, 5)
-    addSlider("Aura", "Aura", "Adds pick radius: +10 px per point.", 0, 10, 1)
+    -- Shared aim settings list ------------------------------------------------
+    local function addAimSettings(pageApi, cfg, enableTitle, enableDesc)
+        pageApi.addSection("Aim")
+        pageApi.addToggle(cfg, "Enabled", enableTitle, enableDesc)
+        pageApi.addSlider(cfg, "FOV", "FOV Radius (px)", "Pick radius around your cursor.", 25, 800, 5)
+        pageApi.addSlider(cfg, "Aura", "Aura", "Adds pick radius: +10 px per point.", 0, 10, 1)
 
-    addSection("Prediction")
-    addSlider("SimTimer", "Sim Timer (ms)", "Target sample rate.", 10, 200, 5)
-    addSlider("Interval", "Interval (ms)", "Time window for the speed sample.", 50, 1000, 20)
-    addToggle("PredictPing", "Predict Ping", "Use ping as lead time.")
-    addToggle("PredictJump", "Predict Jump", "Add vertical lead (V %).")
-    addToggle("PredictLag", "Predict Lag", "Add 50 ms of extra lead time.")
-    addToggle("PrioritizePing", "Prioritize Ping", "Use real ping. Off = fixed 50 ms.")
-    addSlider("H", "Horizontal (H %)", "Horizontal lead scale.", 0, 200, 1)
-    addSlider("V", "Vertical (V %)", "Vertical lead scale. Needs Predict Jump.", 0, 200, 1)
+        pageApi.addSection("Prediction")
+        pageApi.addSlider(cfg, "SimTimer", "Sim Timer (ms)", "Target sample rate.", 10, 200, 5)
+        pageApi.addSlider(cfg, "Interval", "Interval (ms)", "Time window for the speed sample.", 50, 1000, 20)
+        pageApi.addToggle(cfg, "PredictPing", "Predict Ping", "Use ping as lead time.")
+        pageApi.addToggle(cfg, "PredictJump", "Predict Jump", "Add vertical lead (V %).")
+        pageApi.addToggle(cfg, "PredictLag", "Predict Lag", "Add 50 ms of extra lead time.")
+        pageApi.addToggle(cfg, "PrioritizePing", "Prioritize Ping", "Use real ping. Off = fixed 50 ms.")
+        pageApi.addSlider(cfg, "H", "Horizontal (H %)", "Horizontal lead scale.", 0, 200, 1)
+        pageApi.addSlider(cfg, "V", "Vertical (V %)", "Vertical lead scale. Needs Predict Jump.", 0, 200, 1)
 
-    addSection("Offsets")
-    addSlider("X", "X Offset", "World offset in studs.", -15, 15, 0.5)
-    addSlider("Y", "Y Offset", "World offset in studs.", -15, 15, 0.5)
-    addSlider("Z", "Z Offset", "World offset in studs.", -15, 15, 0.5)
+        pageApi.addSection("Offsets")
+        pageApi.addSlider(cfg, "X", "X Offset", "World offset in studs.", -15, 15, 0.5)
+        pageApi.addSlider(cfg, "Y", "Y Offset", "World offset in studs.", -15, 15, 0.5)
+        pageApi.addSlider(cfg, "Z", "Z Offset", "World offset in studs.", -15, 15, 0.5)
+    end
 
-    scroll.CanvasSize = UDim2.new(0, 0, 0, cursorY + 8)
+    -- Knife page --------------------------------------------------------------
+    local knifeApi = createPage("Knife", "SILENT AIM", "Throws lock to the best target in your FOV.", 82)
+    knifeApi.addSection("Kill Aura")
+    knifeApi.addToggle(KnifeConfig, "KillAura", "Kill Aura", "Stabs every player, through walls, no range limit.")
+    addAimSettings(knifeApi, KnifeConfig, "Enable Knife Silent Aim", "Throws lock to the best target in your FOV.")
+    knifeApi.finish()
 
-    -- Gun page (Coming Soon, disabled)
-    local gunPage = new("Frame", {
-        Name = "GunPage",
-        Size = UDim2.new(1, 0, 1, 0),
-        BackgroundTransparency = 1,
-        Visible = false,
-    }, content)
+    -- Gun page ----------------------------------------------------------------
+    local gunApi = createPage("Gun", "SILENT AIM", "Shots lock to the best target in your FOV.", 62)
+    addAimSettings(gunApi, GunConfig, "Enable Gun Silent Aim", "Shots lock to the best target in your FOV.")
+    gunApi.finish()
 
-    local soonCard = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0.5, 0, 0.5, 0),
-        Size = UDim2.fromOffset(320, 116),
-        BackgroundColor3 = Theme.Card,
-        BorderSizePixel = 0,
-    }, gunPage)
-    corner(soonCard, 8)
-    stroke(soonCard, Theme.Line, 0.93, 1)
+    -- ESP page ----------------------------------------------------------------
+    local espApi = createPage("Player ESP", "ROLES", "Sheriff blue · Murderer red · Hero yellow · Innocent green.", 116)
+    espApi.addSection("Player ESP")
+    espApi.addToggle(VisualsConfig, "Names", "Names", "Show player names. Color = role.")
+    espApi.addToggle(VisualsConfig, "Distance", "Distance", "Show distance in studs below the player.")
+    espApi.addToggle(VisualsConfig, "Skeleton", "Skeleton", "Draw a line skeleton on the player.")
+    espApi.addToggle(VisualsConfig, "Box", "Box", "Draw a 2D box around the player.")
+    espApi.addToggle(VisualsConfig, "Chams", "Chams", "Glow the player through walls.")
+    espApi.finish()
 
-    local soonBadge = new("TextLabel", {
-        Text = "COMING SOON",
-        Font = Enum.Font.GothamBold,
-        TextSize = 9,
-        TextColor3 = Theme.TextDim,
-        BackgroundColor3 = Color3.fromRGB(26, 26, 30),
-        BorderSizePixel = 0,
-        AnchorPoint = Vector2.new(0.5, 0),
-        Position = UDim2.new(0.5, 0, 0, 16),
-        Size = UDim2.fromOffset(92, 17),
-    }, soonCard)
-    corner(soonBadge, 4)
+    -- Gun visuals page --------------------------------------------------------
+    local gunVisualApi = createPage("Gun", "VISUALS", "Gun holder: Sheriff blue, Hero yellow.", 62)
+    gunVisualApi.addSection("Gun")
+    gunVisualApi.addToggle(VisualsConfig, "GunESP", "Gun ESP", "Box and GUN tag on the player who holds the gun.")
+    gunVisualApi.addToggle(VisualsConfig, "GunChams", "Gun Chams", "Glow the player who holds the gun.")
+    gunVisualApi.finish()
 
-    new("TextLabel", {
-        Text = "Gun",
-        Font = Enum.Font.GothamBold,
-        TextSize = 19,
-        TextColor3 = Theme.Text,
-        BackgroundTransparency = 1,
-        AnchorPoint = Vector2.new(0.5, 0),
-        Position = UDim2.new(0.5, 0, 0, 42),
-        Size = UDim2.fromOffset(200, 24),
-    }, soonCard)
-    new("TextLabel", {
-        Text = "Gun silent aim comes in the next Krici update.",
-        Font = Enum.Font.Gotham,
-        TextSize = 11,
-        TextColor3 = Theme.TextDim,
-        BackgroundTransparency = 1,
-        AnchorPoint = Vector2.new(0.5, 0),
-        Position = UDim2.new(0.5, 0, 0, 72),
-        Size = UDim2.fromOffset(300, 16),
-    }, soonCard)
+    local pages = { knifeApi.page, gunApi.page, espApi.page, gunVisualApi.page }
 
-    -- Menus (Knife / Gun) ----------------------------------------------------
-    local function makeMenuItem(labelText, y, badge, dimmed)
+    -- Menus ------------------------------------------------------------------
+    local function makeMenuItem(labelText, y)
         local item = new("TextButton", {
             Text = "",
             AutoButtonColor = false,
@@ -1094,13 +1600,14 @@ local function buildUI()
             BackgroundColor3 = Theme.CardHover,
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
+            Visible = false,
         }, side)
         corner(item, 7)
 
         local icon = new("Frame", {
             Size = UDim2.fromOffset(7, 7),
             Position = UDim2.new(0, 12, 0.5, -3.5),
-            BackgroundColor3 = dimmed and Color3.fromRGB(70, 70, 78) or Theme.TextDim,
+            BackgroundColor3 = Theme.TextDim,
             BorderSizePixel = 0,
         }, item)
         corner(icon, 2)
@@ -1109,74 +1616,102 @@ local function buildUI()
             Text = labelText,
             Font = Enum.Font.GothamMedium,
             TextSize = 13,
-            TextColor3 = dimmed and Theme.TextMuted or Theme.TextDim,
+            TextColor3 = Theme.TextDim,
             BackgroundTransparency = 1,
             Position = UDim2.fromOffset(27, 0),
-            Size = UDim2.new(1, badge and -50 or -34, 1, 0),
+            Size = UDim2.new(1, -34, 1, 0),
             TextXAlignment = Enum.TextXAlignment.Left,
         }, item)
-
-        if badge then
-            local badgeLabel = new("TextLabel", {
-                Text = badge,
-                Font = Enum.Font.GothamBold,
-                TextSize = 8,
-                TextColor3 = Color3.fromRGB(120, 120, 130),
-                BackgroundColor3 = Color3.fromRGB(26, 26, 30),
-                BorderSizePixel = 0,
-                AnchorPoint = Vector2.new(1, 0.5),
-                Position = UDim2.new(1, -8, 0.5, 0),
-                Size = UDim2.fromOffset(36, 15),
-            }, item)
-            corner(badgeLabel, 4)
-        end
 
         return item, icon, textLabel
     end
 
-    local knifeItem, knifeIcon, knifeLabel = makeMenuItem("Knife", 62, nil, false)
-    local gunItem, gunIcon, gunLabel = makeMenuItem("Gun", 104, "SOON", true)
+    local TabDefs = {
+        { name = "Combat", caption = "Krici hub", items = { "Knife", "Gun" } },
+        { name = "Visuals", caption = "Krici visuals", items = { "ESP", "Gun" } },
+    }
 
-    local selected = 1
-
-    local function paintMenu()
-        local knifeOn = selected == 1
-        knifeItem.BackgroundTransparency = knifeOn and 0 or 1
-        knifeItem.BackgroundColor3 = Theme.CardHover
-        knifeLabel.TextColor3 = knifeOn and Theme.Text or Theme.TextDim
-        knifeIcon.BackgroundColor3 = knifeOn and Theme.Text or Theme.TextDim
-
-        local gunOn = selected == 2
-        gunItem.BackgroundTransparency = gunOn and 0 or 1
-        gunItem.BackgroundColor3 = Theme.CardHover
-        gunLabel.TextColor3 = gunOn and Color3.fromRGB(196, 196, 204) or Theme.TextMuted
-        gunIcon.BackgroundColor3 = gunOn and Color3.fromRGB(150, 150, 160) or Color3.fromRGB(70, 70, 78)
-
-        knifePage.Visible = knifeOn
-        gunPage.Visible = gunOn
+    local sideItems = { {}, {} }
+    for tabIndex, def in ipairs(TabDefs) do
+        for menuIndex, labelText in ipairs(def.items) do
+            local item, icon, textLabel = makeMenuItem(labelText, 62 + (menuIndex - 1) * 42)
+            sideItems[tabIndex][menuIndex] = { item = item, icon = icon, label = textLabel, tab = tabIndex, menu = menuIndex }
+        end
     end
 
-    local function bindMenu(item, index)
+    local activeTab = 1
+    local activeMenu = 1
+
+    local function paintAll()
+        for index, nav in ipairs(navs) do
+            local on = (index == activeTab)
+            nav.tile.BackgroundTransparency = on and 0 or 1
+            nav.iconStroke.Color = on and Theme.Text or Theme.TextDim
+            nav.iconStroke.Transparency = on and 0.1 or 0.35
+            nav.pin.BackgroundColor3 = on and Theme.Text or Theme.TextMuted
+        end
+
+        local def = TabDefs[activeTab]
+        sideHeading.Text = def.name
+        sideCaption.Text = def.caption
+
+        for tabIndex, items in ipairs(sideItems) do
+            for menuIndex, entry in ipairs(items) do
+                local tabOn = (tabIndex == activeTab)
+                local on = tabOn and menuIndex == activeMenu
+                entry.item.Visible = tabOn
+                entry.item.BackgroundColor3 = Theme.CardHover
+                entry.item.BackgroundTransparency = on and 0 or 1
+                entry.label.TextColor3 = on and Theme.Text or Theme.TextDim
+                entry.icon.BackgroundColor3 = on and Theme.Text or Theme.TextDim
+            end
+        end
+
+        for pageIndex, page in ipairs(pages) do
+            local pageTab = math.floor((pageIndex - 1) / 2) + 1
+            local pageMenu = ((pageIndex - 1) % 2) + 1
+            page.Visible = (pageTab == activeTab) and (pageMenu == activeMenu)
+        end
+    end
+
+    local function bindMenu(entry)
+        local item = entry.item
         item.MouseEnter:Connect(function()
-            if selected ~= index then
+            local on = (entry.tab == activeTab and entry.menu == activeMenu)
+            if not on then
                 item.BackgroundColor3 = Theme.Card
                 item.BackgroundTransparency = 0.5
             end
         end)
         item.MouseLeave:Connect(function()
-            if selected ~= index then
+            local on = (entry.tab == activeTab and entry.menu == activeMenu)
+            if not on then
+                item.BackgroundColor3 = Theme.CardHover
                 item.BackgroundTransparency = 1
             end
         end)
         item.Activated:Connect(function()
-            selected = index
-            paintMenu()
+            activeTab = entry.tab
+            activeMenu = entry.menu
+            paintAll()
         end)
     end
 
-    bindMenu(knifeItem, 1)
-    bindMenu(gunItem, 2)
-    paintMenu()
+    for _, items in ipairs(sideItems) do
+        for _, entry in ipairs(items) do
+            bindMenu(entry)
+        end
+    end
+
+    for index, nav in ipairs(navs) do
+        nav.button.Activated:Connect(function()
+            activeTab = index
+            activeMenu = 1
+            paintAll()
+        end)
+    end
+
+    paintAll()
 
     -- Window controls --------------------------------------------------------
     local minimized = false
@@ -1193,7 +1728,7 @@ local function buildUI()
         if unload then unload() end
     end)
 
-    -- Drag
+    -- Drag -------------------------------------------------------------------
     local dragging = false
     local dragStart, startPos = nil, nil
     dragArea.InputBegan:Connect(function(input)
@@ -1231,6 +1766,17 @@ unload = function()
         pcall(function() Screen:Destroy() end)
         Screen = nil
     end
+    if ESP.gui then
+        pcall(function() ESP.gui:Destroy() end)
+    end
+    for player in pairs(ESP.highlights) do
+        local hl = ESP.highlights[player]
+        if hl then pcall(function() hl:Destroy() end) end
+    end
+    ESP.gui = nil
+    ESP.folder = nil
+    ESP.highlights = {}
+    ESP.entries = {}
     for _, entry in ipairs(serviceHooks) do
         pcall(function()
             entry.svc[entry.key] = entry.raw
@@ -1266,5 +1812,9 @@ if not okUI then
     warn("[Krici] UI error: " .. tostring(uiError))
 end
 
-print("[Krici] loaded | tab=Combat | menus=Knife,Gun(soon) | hooks: namecall=" .. tostring(hookedNamecall))
+track(RunService.RenderStepped:Connect(function()
+    if not Running then return end
+    pcall(updateVisuals)
+end))
 
+print("[Krici] loaded | tabs=Combat,Visuals | menus=Knife,Gun,ESP,GunVisuals | hooks: namecall=" .. tostring(hookedNamecall))
