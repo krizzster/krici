@@ -2561,8 +2561,9 @@ local function buildUI()
         { name = "Testing", caption = "Krici debug", items = { "Debug", "Configs" } },
     }
 
-    local sideItems = { {}, {} }
+    local sideItems = {}
     for tabIndex, def in ipairs(TabDefs) do
+        sideItems[tabIndex] = {}
         for menuIndex, labelText in ipairs(def.items) do
             local item, icon, textLabel = makeMenuItem(labelText, 62 + (menuIndex - 1) * 42)
             sideItems[tabIndex][menuIndex] = { item = item, icon = icon, label = textLabel, tab = tabIndex, menu = menuIndex }
